@@ -297,8 +297,9 @@ def _signal_message(r):
     tp2_pct = ((t2 / entry) - 1.0) * 100.0 if entry else 0.0
     tp3_pct = ((t3 / entry) - 1.0) * 100.0 if entry else 0.0
     trend_4h = str(r.get("trend_4h", "?")).upper()
+    trend_tf = str(r.get("trend_tf") or ("1d" if r.get("interval") in ("4h", "1d") else "4h"))
     mkt_reg = str(r.get("market_regime", "")).upper()
-    trend_str = f"4h {trend_4h}" + (f" · Market {mkt_reg}" if mkt_reg and mkt_reg != "UNKNOWN" else "")
+    trend_str = f"{trend_tf} {trend_4h}" + (f" · Market {mkt_reg}" if mkt_reg and mkt_reg != "UNKNOWN" else "")
     star = " ⭐" if r.get("star") else ""
     lines = [
         f"🟢 <b>SPOT BUY · ${esc(r['coin'])}</b> ({r['interval']}){star}",
@@ -408,10 +409,10 @@ def _dedupe_buy_signals(hits, fired, now_ts, active_coins=None, entry_change_pct
 
 def run_buy(token, chat_id, realtime_cache=None):
     cfg = load_cfg()
-    allowed_intervals = ("5m", "15m", "30m", "45m", "1h")
+    allowed_intervals = ("5m", "15m", "30m", "45m", "1h", "4h", "1d")
     intervals = [i for i in cfg.get("buy_intervals", list(allowed_intervals)) if i in allowed_intervals]
     if not intervals:
-        intervals = ["5m", "15m", "30m", "45m", "1h"]
+        intervals = ["15m", "1h", "4h", "1d"]
 
     t24 = fetch_binance_24h()
     q = crypto_quote(t24)
@@ -457,7 +458,7 @@ def run_buy(token, chat_id, realtime_cache=None):
         )
         if sig:
             results.append(sig)
-        if bool(cfg.get("sls_enabled", True)) and bool(cfg.get("sls_standalone_signals_enabled", False)):
+        if bool(cfg.get("sls_enabled", True)) and bool(cfg.get("sls_standalone_signals_enabled", False)) and interval in sls_strategy.INTERVALS:
             sls = sls_strategy.evaluate_sls_coin(
                 sym, interval=interval, cfg=cfg, chg24=chg.get(sym, 0.0),
                 error_logger=lambda m: log("SLS", m),

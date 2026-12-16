@@ -219,7 +219,8 @@ def run_cycle(token, chat_id, cfg):
                 "realized_pnl_pct": pos.get("realized_pnl_pct"),
             }
 
-        if age_days >= expiry_days:
+        pos_expiry_days = max(expiry_days, float(cfg.get("swing_1d_expiry_days", 30))) if pos.get("interval") == "1d" else expiry_days
+        if age_days >= pos_expiry_days:
             pos["expiry_days"] = round(age_days, 1)
             blended_net = partial_tp.compute_blended_pnl_pct(pos, price, round_trip_cost_pct=0.30)
             outcome = "WIN" if (pos.get("tp1_hit") and blended_net > 0.0) else "EXPIRED"

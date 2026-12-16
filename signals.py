@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Crypto-only signal engine: multi-timeframe scalp + small-trade setups."""
 
+import threading
+import time
+
 import indicators as ind
 from botutil import http_json
 import signal_history
@@ -13,14 +16,77 @@ from traps import detect_price_trap
 from smart_money.volume_cvd import compute_volume_cvd_analytics
 
 BN = "https://data-api.binance.vision"
-VALID_INTERVALS = {"5m", "15m", "1h", "4h"}
+VALID_INTERVALS = {"5m", "15m", "1h", "4h", "1d"}
+_TREND_CACHE = {}
+_TREND_LOCK = threading.Lock()
+_TREND_CACHE_TTL_SEC = 60.0
 
 # Strategy-specific BUY profiles. 24h volume remains a liquidity filter only.\n# Recall is intentionally relaxed modestly; core entry confirmation, R:R, target\n# envelope, regime protection, and outcome-aware adaptive screening remain hard gates.\n# These are not an 80% win-rate guarantee; precision is validated out-of-sample.
 STRATEGY_PROFILES = {
     "scalp_5m": {"kind": "Scalp", "interval": "5m", "min_vol_x": 1.25, "min_score": 59, "min_rr": 1.80, "stop_atr": 1.15, "target_atr": 3.0},
     "scalp_15m": {"kind": "Scalp", "interval": "15m", "min_vol_x": 1.15, "min_score": 57, "min_rr": 1.70, "stop_atr": 1.40, "target_atr": 4.0},
     "small_trade_1h": {"kind": "Small Trade", "interval": "1h", "min_vol_x": 1.05, "min_score": 55, "min_rr": 1.60, "stop_atr": 1.80, "target_atr": 5.5},
+    "swing_4h": {"kind": "Swing 4h", "interval": "4h", "min_vol_x": 1.05, "min_score": 55, "min_rr": 1.50, "stop_atr": 2.00, "target_atr": 4.0},
+    "swing_1d": {"kind": "Swing 1d", "interval": "1d", "min_vol_x": 1.05, "min_score": 55, "min_rr": 1.50, "stop_atr": 2.00, "target_atr": 4.8},
 }
+
+
+def _higher_trend_interval(interval):
+    if interval in ("4h", "1d"):
+        return "1d"
+    return "4h"
+
+
+def _interval_params(interval, cfg=None):
+    """Return timeframe-specific stop/target and precision parameters."""
+    cfg = cfg or {}
+    if interval == "4h":
+        return {
+            "stop_atr": 2.0,
+            "max_stop_pct": min(0.08, max(0.02, float(cfg.get("swing_4h_max_stop_pct", 0.055) or 0.055))),
+            "min_stop_pct": 0.015,
+            "max_atr_pct": float(cfg.get("swing_4h_max_atr_pct", 0.030) or 0.030),
+            "rsi_max": float(cfg.get("swing_4h_rsi_max", 36.0) or 36.0),
+            "min_body_ratio": float(cfg.get("swing_4h_min_body_ratio", 0.52) or 0.52),
+            "max_upper_wick": float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
+            "min_ema20_atr": float(cfg.get("absorption_min_ema20_atr", -2.5)),
+            "tp1_atr": 1.40,
+            "tp2_atr": 2.60,
+            "tp3_atr": 4.00,
+            "tp1_min_pct": 0.015,
+            "require_cvd": bool(cfg.get("swing_require_cvd", False)),
+        }
+    if interval == "1d":
+        return {
+            "stop_atr": 2.0,
+            "max_stop_pct": min(0.12, max(0.03, float(cfg.get("swing_1d_max_stop_pct", 0.085) or 0.085))),
+            "min_stop_pct": 0.020,
+            "max_atr_pct": float(cfg.get("swing_1d_max_atr_pct", 0.075) or 0.075),
+            "rsi_max": float(cfg.get("swing_1d_rsi_max", 44.0) or 44.0),
+            "min_body_ratio": float(cfg.get("swing_1d_min_body_ratio", 0.50) or 0.50),
+            "max_upper_wick": float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
+            "min_ema20_atr": float(cfg.get("absorption_min_ema20_atr", -2.5)),
+            "tp1_atr": 1.50,
+            "tp2_atr": 3.00,
+            "tp3_atr": 4.80,
+            "tp1_min_pct": 0.025,
+            "require_cvd": bool(cfg.get("swing_require_cvd", False)),
+        }
+    return {
+        "stop_atr": 1.8,
+        "max_stop_pct": min(0.045, max(0.01, float(cfg.get("max_stop_pct", 0.035) or 0.035))),
+        "min_stop_pct": 0.008,
+        "max_atr_pct": float(cfg.get("absorption_max_atr_pct", 0.022) or 0.022),
+        "rsi_max": float(cfg.get("absorption_rsi_max", 42.0) or 42.0),
+        "min_body_ratio": float(cfg.get("absorption_min_body_ratio", 0.55) or 0.55),
+        "max_upper_wick": float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
+        "min_ema20_atr": float(cfg.get("absorption_min_ema20_atr", -2.5)),
+        "tp1_atr": 1.40,
+        "tp2_atr": 2.60,
+        "tp3_atr": 3.80,
+        "tp1_min_pct": 0.011,
+        "require_cvd": bool(cfg.get("signal_require_cvd", True)),
+    }
 
 
 def strategy_profile(interval):
@@ -91,18 +157,42 @@ def analyze_coin_daily(coin, fng_nudge=0.0, min_bars=35, vol_map=None):
 def _pct(a,b): return (a/b-1.0)*100.0 if b else 0.0
 
 
-def _fetch_klines(coin, interval, limit):
-    data=http_json(f"{BN}/api/v3/klines?symbol={coin}USDT&interval={interval}&limit={limit}",timeout=15)
-    return data if len(data)>=70 else None
+def _fetch_klines(coin, interval, limit, min_len=70):
+    data = http_json(f"{BN}/api/v3/klines?symbol={coin}USDT&interval={interval}&limit={limit}", timeout=15)
+    return data if len(data) >= min_len else None
 
 
-def _trend_filter(coin):
-    data=_fetch_klines(coin,"4h",100)
-    if not data: return None
-    closes=[float(k[4]) for k in data]; e20=ind.ema(closes,20)[-1]; e50=ind.ema(closes,50)[-1]; m,sig,_=ind.macd(closes)
-    if closes[-1]>e20>e50 and m[-1]>=sig[-1]: return {"state":"BULLISH","score":12}
-    if closes[-1]<e20<e50 and m[-1]<sig[-1]: return {"state":"BEARISH","score":-10}
-    return {"state":"MIXED","score":3}
+def _trend_filter(coin, interval="4h"):
+    cache_key = (str(coin).upper(), interval)
+    now = time.monotonic()
+    with _TREND_LOCK:
+        cached = _TREND_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _TREND_CACHE_TTL_SEC:
+            return dict(cached[1]) if cached[1] is not None else None
+
+    used_tf = interval
+    min_len = 55 if interval == "1w" else 70
+    data = _fetch_klines(coin, interval, 100, min_len=min_len)
+    if not data and interval == "1w":
+        used_tf = "1d"
+        data = _fetch_klines(coin, "1d", 100, min_len=55)
+    if not data:
+        return None
+    closes = [float(k[4]) for k in data]
+    if len(closes) < 55:
+        return None
+    e20 = ind.ema(closes, 20)[-1]
+    e50 = ind.ema(closes, 50)[-1]
+    m, sig, _ = ind.macd(closes)
+    if closes[-1] > e20 > e50 and m[-1] >= sig[-1]:
+        out = {"state": "BULLISH", "score": 12, "tf": used_tf}
+    elif closes[-1] < e20 < e50 and m[-1] < sig[-1]:
+        out = {"state": "BEARISH", "score": -10, "tf": used_tf}
+    else:
+        out = {"state": "MIXED", "score": 3, "tf": used_tf}
+    with _TREND_LOCK:
+        _TREND_CACHE[cache_key] = (now, dict(out))
+    return out
 
 
 def _setup_type(price,resistance,support,e20,vol_ratio,macd_rising,rsi):
@@ -225,13 +315,14 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
         if is_trap:
             return _audit_reject(audit, "price_trap")
 
+        params = _interval_params(interval, cfg)
         cvd_res = None
         if len(data[0]) >= 10:
             try:
                 cvd_res = compute_volume_cvd_analytics(data)
             except Exception:
                 cvd_res = None
-        if bool((cfg or {}).get("signal_require_cvd", True)) and cvd_res is not None and cvd_res.data_confidence >= 40.0:
+        if params["require_cvd"] and cvd_res is not None and cvd_res.data_confidence >= 40.0:
             cvd_ok = (
                 cvd_res.cvd_slope_normalized >= -0.01
                 or cvd_res.absorption_detected
@@ -245,9 +336,11 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
         range_high = max(highs[-12:-1])
         macd_rising = hist[-1] > hist[-2]
         ema_bull = e9[-1] > e21[-1] and price > e20[-1]
-        trend = _trend_filter(coin)
+        htf = _higher_trend_interval(interval)
+        trend = _trend_filter(coin) if htf == "4h" else _trend_filter(coin, htf)
         if not trend:
             return _audit_reject(audit, "trend_data")
+        htf_used = trend.get("tf", htf)
         if bool((cfg or {}).get("signal_block_bearish_regime", True)) and trend["state"] == "BEARISH":
             return _audit_reject(audit, "bearish_trend")
 
@@ -260,13 +353,13 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
         if not cfg_require_retest and not cfg_require_sweep:
             entry = _evaluate_absorption_bounce(
                 opens, highs, lows, closes, vols, rsi_prev, rsi_curr, hist, a,
-                cvd_res=cvd_res, taker_buy_ratio=tbr,
-                rsi_max=float((cfg or {}).get("absorption_rsi_max", 42.0) or 42.0),
+                cvd_res=(cvd_res if params["require_cvd"] else None), taker_buy_ratio=tbr,
+                rsi_max=params["rsi_max"],
                 ema20=e20[-1],
-                max_atr_pct=float((cfg or {}).get("absorption_max_atr_pct", 0.022) or 0.022),
-                min_body_ratio=float((cfg or {}).get("absorption_min_body_ratio", 0.55) or 0.55),
-                max_upper_wick=float((cfg or {}).get("absorption_max_upper_wick", 0.30) or 0.30),
-                min_ema20_atr=float((cfg or {}).get("absorption_min_ema20_atr", -2.5)),
+                max_atr_pct=params["max_atr_pct"],
+                min_body_ratio=params["min_body_ratio"],
+                max_upper_wick=params["max_upper_wick"],
+                min_ema20_atr=params["min_ema20_atr"],
             )
         else:
             entry = evaluate_entry(
@@ -342,17 +435,16 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
             reasons.append("liquidity sweep + reclaim")
         if structure["compression"] > 0.15:
             reasons.append("compression before expansion")
-        reasons.append(f"4h {trend['state'].lower()}")
+        reasons.append(f"{htf_used} {trend['state'].lower()}")
         score = max(0, min(100, score))
 
-        stop_atr = min(2.0, 1.8)
-        max_stop_pct = min(0.045, max(0.01, float((cfg or {}).get("max_stop_pct", 0.035))))
-        stop_dist = min(max(stop_atr * a, price * 0.008), price * max_stop_pct)
+        stop_atr = min(2.0, params["stop_atr"])
+        stop_dist = min(max(stop_atr * a, price * params["min_stop_pct"]), price * params["max_stop_pct"])
         stop = price - stop_dist
         risk_pct = _pct(price, stop)
-        t1_base = max(price * 1.011, price + 1.40 * a)
-        t2_base = max(t1_base * 1.008, price + 2.60 * a)
-        t3_base = max(t2_base * 1.010, price + 3.80 * a)
+        t1_base = max(price * (1.0 + params["tp1_min_pct"]), price + params["tp1_atr"] * a)
+        t2_base = max(t1_base * 1.008, price + params["tp2_atr"] * a)
+        t3_base = max(t2_base * 1.010, price + params["tp3_atr"] * a)
         target = min(price * (1.0 + float(max_potential_pct) / 100.0), t3_base)
         potential = _pct(target, price)
         if potential < min_potential_pct:
@@ -446,7 +538,7 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
             "rsi": round(r, 1), "vol_x": round(vol_ratio, 2), "chg24": round(float(chg24 or 0), 2),
             "st": round(score, 1), "score": round(score, 1), "potential_pct": round(potential, 1),
             "risk_pct": round(risk_pct, 2), "rr": round(rr, 2), "atr": round(a, 6),
-            "resistance": resistance, "support": support, "setup_type": setup, "trend_4h": trend["state"],
+            "resistance": resistance, "support": support, "setup_type": setup, "trend_4h": trend["state"], "trend_tf": htf_used,
             "e9_e21": e9[-1] > e21[-1], "macd_rising": macd_rising, "reasons": reasons,
             "entry_quality": round(entry_quality, 1), "expansion_score": round(expansion_score, 1),
             "target_quality_mode": target_plan["mode"],

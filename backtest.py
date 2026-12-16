@@ -19,17 +19,60 @@ from traps import detect_price_trap
 from smart_money.volume_cvd import compute_volume_cvd_analytics
 
 BN = "https://data-api.binance.vision"
-INTERVALS = ("5m", "15m", "1h")
-HORIZON_BARS = {"5m": 72, "15m": 48, "1h": 48}
-STOP_MULT = {"5m": 1.8, "15m": 1.8, "1h": 1.8}
-TARGET_MULT = {"5m": 3.8, "15m": 3.8, "1h": 3.8}
-STAGED_TP_ATR = {"5m": (1.40, 2.60, 3.80), "15m": (1.40, 2.60, 3.80), "1h": (1.40, 2.60, 3.80)}
+INTERVALS = ("5m", "15m", "1h", "4h", "1d")
+HORIZON_BARS = {"5m": 72, "15m": 48, "1h": 48, "4h": 48, "1d": 35}
+STOP_MULT = {"5m": 1.8, "15m": 1.8, "1h": 1.8, "4h": 2.0, "1d": 2.0}
+TARGET_MULT = {"5m": 3.8, "15m": 3.8, "1h": 3.8, "4h": 4.0, "1d": 4.8}
+STAGED_TP_ATR = {
+    "5m": (1.40, 2.60, 3.80),
+    "15m": (1.40, 2.60, 3.80),
+    "1h": (1.40, 2.60, 3.80),
+    "4h": (1.40, 2.60, 4.00),
+    "1d": (1.50, 3.00, 4.80),
+}
 COST_PCT = 0.30
 MAX_STOP_PCT = 0.035
 BREAKEVEN_BUFFER_PCT = 0.35
 TP1_ALLOC = 0.40
 TP2_ALLOC = 0.40
 TP3_ALLOC = 0.20
+
+
+def interval_risk_defaults(interval, cfg=None):
+    """Return timeframe-appropriate risk and absorption defaults."""
+    cfg = cfg or {}
+    if interval == "4h":
+        return {
+            "max_stop_pct": float(cfg.get("swing_4h_max_stop_pct", 0.055) or 0.055),
+            "min_stop_pct": 0.015,
+            "hard_cap_pct": 0.08,
+            "max_atr_pct": float(cfg.get("swing_4h_max_atr_pct", 0.030) or 0.030),
+            "rsi_max": float(cfg.get("swing_4h_rsi_max", 36.0) or 36.0),
+            "min_body_ratio": float(cfg.get("swing_4h_min_body_ratio", 0.52) or 0.52),
+            "tp1_min_pct": 0.015,
+            "require_cvd": bool(cfg.get("swing_require_cvd", False)),
+        }
+    if interval == "1d":
+        return {
+            "max_stop_pct": float(cfg.get("swing_1d_max_stop_pct", 0.085) or 0.085),
+            "min_stop_pct": 0.020,
+            "hard_cap_pct": 0.12,
+            "max_atr_pct": float(cfg.get("swing_1d_max_atr_pct", 0.075) or 0.075),
+            "rsi_max": float(cfg.get("swing_1d_rsi_max", 44.0) or 44.0),
+            "min_body_ratio": float(cfg.get("swing_1d_min_body_ratio", 0.50) or 0.50),
+            "tp1_min_pct": 0.025,
+            "require_cvd": bool(cfg.get("swing_require_cvd", False)),
+        }
+    return {
+        "max_stop_pct": float(cfg.get("max_stop_pct", MAX_STOP_PCT) or MAX_STOP_PCT),
+        "min_stop_pct": 0.008,
+        "hard_cap_pct": 0.045,
+        "max_atr_pct": float(cfg.get("absorption_max_atr_pct", 0.022) or 0.022),
+        "rsi_max": float(cfg.get("absorption_rsi_max", 42.0) or 42.0),
+        "min_body_ratio": float(cfg.get("absorption_min_body_ratio", 0.55) or 0.55),
+        "tp1_min_pct": 0.011,
+        "require_cvd": bool(cfg.get("signal_require_cvd", True)),
+    }
 
 
 def _fetch_history(symbol, interval, bars=3000):
@@ -78,14 +121,19 @@ def _trend_state(closes):
 
 
 def _signal_at(rows, i, interval, min_vol_x=1.05, min_potential_pct=1.2,
-               max_potential_pct=25.0, min_score=58.0, min_rr=1.4,
+               max_potential_pct=40.0, min_score=58.0, min_rr=1.4,
                trend_rows=None, require_retest=False, require_cvd=True,
-               max_stop_pct=MAX_STOP_PCT, legacy_mode=False, btc_trend_rows=None,
-               max_atr_pct=0.022, min_body_ratio=0.55, max_upper_wick=0.30,
-               min_ema20_atr=-2.5):
+               max_stop_pct=None, legacy_mode=False, btc_trend_rows=None,
+               max_atr_pct=None, min_body_ratio=None, max_upper_wick=0.30,
+               min_ema20_atr=-2.5, rsi_max=None):
     """Recreate the live signal rules using data available at candle i only."""
     if i < 70:
         return None
+    iv_def = interval_risk_defaults(interval)
+    eff_max_stop_pct = iv_def["max_stop_pct"] if max_stop_pct is None else float(max_stop_pct)
+    eff_max_atr_pct = iv_def["max_atr_pct"] if max_atr_pct is None else float(max_atr_pct)
+    eff_min_body_ratio = iv_def["min_body_ratio"] if min_body_ratio is None else float(min_body_ratio)
+    eff_rsi_max = iv_def["rsi_max"] if rsi_max is None else float(rsi_max)
     closed = rows[max(0, i - 199):i + 1]
     vols = [float(k[5]) for k in closed]
     if len(vols) < 70:
@@ -109,16 +157,16 @@ def _signal_at(rows, i, interval, min_vol_x=1.05, min_potential_pct=1.2,
     price = closes[-1]
 
     if not legacy_mode:
-        if atr / max(price, 1e-12) > max_atr_pct:
+        if atr / max(price, 1e-12) > eff_max_atr_pct:
             return None
         if atr > 0 and ((price - e20[-1]) / atr) < min_ema20_atr:
             return None
         rng = max(highs[-1] - lows[-1], 1e-12)
         body_ratio = (closes[-1] - opens[-1]) / rng
         upper_wick_ratio = max(0.0, highs[-1] - max(opens[-1], closes[-1])) / rng
-        if not (22.0 <= rsi_prev <= 42.0 and rsi > rsi_prev):
+        if not (22.0 <= rsi_prev <= eff_rsi_max and rsi > rsi_prev):
             return None
-        if not (closes[-1] > opens[-1] and body_ratio >= min_body_ratio and upper_wick_ratio <= max_upper_wick):
+        if not (closes[-1] > opens[-1] and body_ratio >= eff_min_body_ratio and upper_wick_ratio <= max_upper_wick):
             return None
         if not (hist[-1] > hist[-2]):
             return None
@@ -146,8 +194,13 @@ def _signal_at(rows, i, interval, min_vol_x=1.05, min_potential_pct=1.2,
             if len(b_elig) >= 55:
                 bc = [float(k[4]) for k in b_elig]
                 be20 = ind.ema(bc, 20)[-1]; be50 = ind.ema(bc, 50)[-1]
-                bmom = (bc[-1] / bc[-13] - 1.0) * 100.0 if len(bc) >= 13 else 0.0
-                if (bc[-1] < be20 < be50) or bmom <= -2.5:
+                if interval in ("4h", "1d"):
+                    bmom = (bc[-1] / bc[-8] - 1.0) * 100.0 if len(bc) >= 8 else 0.0
+                    bmom_block = bmom <= -5.0
+                else:
+                    bmom = (bc[-1] / bc[-13] - 1.0) * 100.0 if len(bc) >= 13 else 0.0
+                    bmom_block = bmom <= -2.5
+                if (bc[-1] < be20 < be50) or bmom_block:
                     return None
         if require_retest:
             entry_info = evaluate_entry(
@@ -232,12 +285,12 @@ def _signal_at(rows, i, interval, min_vol_x=1.05, min_potential_pct=1.2,
         t2 = price + (target - price) * 0.65
     else:
         stop_atr = min(2.0, STOP_MULT.get(interval, 1.6))
-        cap_pct = min(0.045, max(0.01, float(max_stop_pct)))
-        stop_dist = min(max(stop_atr * atr, price * 0.008), price * cap_pct)
+        cap_pct = min(iv_def["hard_cap_pct"], max(0.01, eff_max_stop_pct))
+        stop_dist = min(max(stop_atr * atr, price * iv_def["min_stop_pct"]), price * cap_pct)
         stop = price - stop_dist
         risk_pct = (price / stop - 1) * 100
         tp1_atr, tp2_atr, tp3_atr = STAGED_TP_ATR.get(interval, (1.40, 2.60, 3.80))
-        t1 = max(price * 1.011, price + tp1_atr * atr)
+        t1 = max(price * (1.0 + iv_def["tp1_min_pct"]), price + tp1_atr * atr)
         t2 = max(t1 * 1.008, price + tp2_atr * atr)
         t3 = max(t2 * 1.010, price + tp3_atr * atr)
         target = min(price * (1 + max_potential_pct / 100), t3)
@@ -352,14 +405,28 @@ def _evaluate(rows, signal_i, signal, horizon, legacy_mode=False):
 
 def run_symbol(symbol, interval="15m", bars=3000, warmup=100,
                min_vol_x=1.05, min_potential_pct=1.2,
-               max_potential_pct=25.0, min_score=58.0, min_rr=1.4,
-               require_retest=False, require_cvd=True, max_stop_pct=MAX_STOP_PCT,
+               max_potential_pct=40.0, min_score=58.0, min_rr=1.4,
+               require_retest=False, require_cvd=True, max_stop_pct=None,
                legacy_mode=False, rows=None, trend_rows=None, btc_trend_rows=None,
-               max_atr_pct=0.022, min_body_ratio=0.55, max_upper_wick=0.30,
-               min_ema20_atr=-2.5):
-    rows = list(rows) if rows is not None else _fetch_history(symbol, interval, bars)
-    trend_rows = list(trend_rows) if trend_rows is not None else _fetch_history(symbol, "4h", max(500, bars // 4))
-    btc_trend_rows = list(btc_trend_rows) if btc_trend_rows is not None else (trend_rows if symbol == "BTC" else _fetch_history("BTC", "4h", max(500, bars // 4)))
+               max_atr_pct=None, min_body_ratio=None, max_upper_wick=0.30,
+               min_ema20_atr=-2.5, rsi_max=None):
+    eff_bars = min(bars, 1500) if interval == "1d" else (min(bars, 2500) if interval == "4h" else bars)
+    rows = list(rows) if rows is not None else _fetch_history(symbol, interval, eff_bars)
+    if trend_rows is not None:
+        trend_rows = list(trend_rows)
+    elif interval == "4h":
+        trend_rows = _fetch_history(symbol, "1d", min(1500, max(500, eff_bars)))
+    elif interval == "1d":
+        trend_rows = rows
+    else:
+        trend_rows = _fetch_history(symbol, "4h", max(500, eff_bars // 4))
+
+    if btc_trend_rows is not None:
+        btc_trend_rows = list(btc_trend_rows)
+    elif interval in ("4h", "1d"):
+        btc_trend_rows = _fetch_history("BTC", "1d", min(1500, max(500, eff_bars)))
+    else:
+        btc_trend_rows = trend_rows if symbol == "BTC" else _fetch_history("BTC", "4h", max(500, eff_bars // 4))
     if len(rows) < warmup + 100:
         return None
     trades = []
@@ -371,7 +438,8 @@ def run_symbol(symbol, interval="15m", bars=3000, warmup=100,
                             max_stop_pct=max_stop_pct, legacy_mode=legacy_mode,
                             btc_trend_rows=btc_trend_rows,
                             max_atr_pct=max_atr_pct, min_body_ratio=min_body_ratio,
-                            max_upper_wick=max_upper_wick, min_ema20_atr=min_ema20_atr)
+                            max_upper_wick=max_upper_wick, min_ema20_atr=min_ema20_atr,
+                            rsi_max=rsi_max)
         if signal:
             result = _evaluate(rows, i, signal, HORIZON_BARS[interval])
             result.update(signal)
@@ -418,23 +486,32 @@ def run_backtest(cfg):
     symbols = [str(x).upper() for x in (cfg.get("backtest_symbols", []) or ["BTC", "ETH", "SOL"])]
     intervals = tuple(x for x in cfg.get("backtest_intervals", INTERVALS) if x in INTERVALS) or INTERVALS
     bars = int(cfg.get("backtest_bars", 3000))
-    kwargs = dict(min_vol_x=float(cfg.get("buy_min_vol_x", 1.05)),
-                  min_potential_pct=float(cfg.get("signal_min_potential_pct", 1.2)),
-                  max_potential_pct=float(cfg.get("signal_max_potential_pct", 25.0)),
-                  min_score=float(cfg.get("signal_min_score", 58)),
-                  min_rr=float(cfg.get("signal_min_rr", 1.4)),
-                  require_retest=bool(cfg.get("signal_require_retest", False)),
-                  require_cvd=bool(cfg.get("signal_require_cvd", True)),
-                  max_stop_pct=float(cfg.get("max_stop_pct", MAX_STOP_PCT)),
-                  max_atr_pct=float(cfg.get("absorption_max_atr_pct", 0.022) or 0.022),
-                  min_body_ratio=float(cfg.get("absorption_min_body_ratio", 0.55) or 0.55),
-                  max_upper_wick=float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
-                  min_ema20_atr=float(cfg.get("absorption_min_ema20_atr", -2.5)))
+    base_kwargs = dict(
+        min_vol_x=float(cfg.get("buy_min_vol_x", 1.05)),
+        min_potential_pct=float(cfg.get("signal_min_potential_pct", 1.2)),
+        max_potential_pct=float(cfg.get("signal_max_potential_pct", 40.0)),
+        min_score=float(cfg.get("signal_min_score", 58)),
+        min_rr=float(cfg.get("signal_min_rr", 1.4)),
+        require_retest=bool(cfg.get("signal_require_retest", False)),
+        max_upper_wick=float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
+        min_ema20_atr=float(cfg.get("absorption_min_ema20_atr", -2.5)),
+    )
     results = []
     for sym in symbols:
         for interval in intervals:
             try:
-                r = run_symbol(sym, interval=interval, bars=bars, **kwargs)
+                iv_def = interval_risk_defaults(interval, cfg)
+                r = run_symbol(
+                    sym,
+                    interval=interval,
+                    bars=bars,
+                    require_cvd=iv_def["require_cvd"],
+                    max_stop_pct=iv_def["max_stop_pct"],
+                    max_atr_pct=iv_def["max_atr_pct"],
+                    min_body_ratio=iv_def["min_body_ratio"],
+                    rsi_max=iv_def["rsi_max"],
+                    **base_kwargs,
+                )
                 if r:
                     results.append(r)
                 print(f"[BACKTEST] {sym} {interval}: done")
@@ -474,9 +551,10 @@ def run_backtest(cfg):
         print(f"[BACKTEST] unable to persist stats: {e}")
 
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    horizons_str = ", ".join(f"{iv}={HORIZON_BARS[iv]} bars" for iv in intervals)
     lines = [f"📈 <b>MTF CRYPTO BACKTEST</b> · {now}",
              "Closed-candle walk-forward · no look-ahead · conservative same-candle SL/TP handling",
-             f"Costs: {COST_PCT:.2f}% round trip · horizons: 5m={HORIZON_BARS['5m']} bars, 15m={HORIZON_BARS['15m']} bars, 1h={HORIZON_BARS['1h']} bars",
+             f"Costs: {COST_PCT:.2f}% round trip · horizons: {horizons_str}",
              ""]
     for r in results:
         if r["win_pct"] is None:

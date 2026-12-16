@@ -34,6 +34,11 @@ class ConfigIntegrityTests(unittest.TestCase):
         self.assertFalse(cfg.get("shadow_trading_enabled"))
         self.assertLessEqual(float(cfg.get("max_stop_pct", 0.0)), 0.045)
         self.assertLessEqual(float(cfg.get("stoploss_pct", 0.0)), 0.045)
+        self.assertLessEqual(float(cfg.get("swing_4h_max_stop_pct", 0.0)), 0.08)
+        self.assertLessEqual(float(cfg.get("swing_1d_max_stop_pct", 0.0)), 0.12)
+        self.assertIn("4h", cfg.get("buy_intervals", []))
+        self.assertIn("1d", cfg.get("buy_intervals", []))
+        self.assertEqual(cfg.get("sl_trigger_mode"), "instant")
 
     def test_single_telegram_buy_emitter_invariant(self):
         with open(CONFIG_PATH, "r", encoding="utf-8") as fh:

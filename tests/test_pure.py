@@ -43,7 +43,7 @@ class TestSignals(unittest.TestCase):
         self.assertEqual(signals.rating(45), "AVOID")
 
     def test_valid_intervals(self):
-        self.assertEqual(signals.VALID_INTERVALS, {"5m", "15m", "1h", "4h"})
+        self.assertEqual(signals.VALID_INTERVALS, {"5m", "15m", "1h", "4h", "1d"})
 
 
 class TestMarkets(unittest.TestCase):
@@ -108,7 +108,7 @@ class TestBacktest(unittest.TestCase):
 
     def test_backtest_intervals(self):
         import backtest
-        self.assertEqual(backtest.INTERVALS, ("5m", "15m", "1h"))
+        self.assertEqual(backtest.INTERVALS, ("5m", "15m", "1h", "4h", "1d"))
 
 
 class TestTraps(unittest.TestCase):

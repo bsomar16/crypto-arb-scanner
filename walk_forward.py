@@ -272,26 +272,60 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
     import backtest
 
     cfg = cfg or {}
-    bars = int(cfg.get("walk_forward_history_bars",
-                      int(cfg.get("walk_forward_train_bars", DEFAULT_TRAIN_BARS))
-                      + int(cfg.get("walk_forward_test_bars", DEFAULT_TEST_BARS))
-                      + int(cfg.get("walk_forward_step_bars", DEFAULT_STEP_BARS)) * int(cfg.get("walk_forward_max_windows", DEFAULT_MAX_WINDOWS))))
+    wf_cfg = dict(cfg)
+    if interval == "4h":
+        default_hist = 2500
+        wf_cfg.setdefault("walk_forward_4h_train_bars", 600)
+        wf_cfg["walk_forward_train_bars"] = int(wf_cfg.get("walk_forward_4h_train_bars", 600))
+        wf_cfg["walk_forward_test_bars"] = int(wf_cfg.get("walk_forward_4h_test_bars", 300))
+        wf_cfg["walk_forward_step_bars"] = int(wf_cfg.get("walk_forward_4h_step_bars", 300))
+        wf_cfg["walk_forward_min_train_bars"] = int(wf_cfg.get("walk_forward_4h_min_train_bars", 300))
+    elif interval == "1d":
+        default_hist = 1500
+        wf_cfg["walk_forward_train_bars"] = int(wf_cfg.get("walk_forward_1d_train_bars", 300))
+        wf_cfg["walk_forward_test_bars"] = int(wf_cfg.get("walk_forward_1d_test_bars", 180))
+        wf_cfg["walk_forward_step_bars"] = int(wf_cfg.get("walk_forward_1d_step_bars", 180))
+        wf_cfg["walk_forward_min_train_bars"] = int(wf_cfg.get("walk_forward_1d_min_train_bars", 200))
+    else:
+        default_hist = (
+            int(cfg.get("walk_forward_train_bars", DEFAULT_TRAIN_BARS))
+            + int(cfg.get("walk_forward_test_bars", DEFAULT_TEST_BARS))
+            + int(cfg.get("walk_forward_step_bars", DEFAULT_STEP_BARS)) * int(cfg.get("walk_forward_max_windows", DEFAULT_MAX_WINDOWS))
+        )
+    bars = int(cfg.get("walk_forward_history_bars", default_hist))
+    if interval in ("4h", "1d"):
+        bars = min(bars, default_hist)
     rows = list(rows) if rows is not None else backtest._fetch_history(symbol, interval, bars)
-    trend_rows = list(trend_rows) if trend_rows is not None else backtest._fetch_history(symbol, "4h", max(500, bars // 4))
-    btc_trend_rows = list(btc_trend_rows) if btc_trend_rows is not None else (trend_rows if str(symbol).upper() == "BTC" else backtest._fetch_history("BTC", "4h", max(500, bars // 4)))
-    if len(rows) < int(cfg.get("walk_forward_min_train_bars", DEFAULT_MIN_TRAIN_BARS)) + int(cfg.get("walk_forward_test_bars", DEFAULT_TEST_BARS)):
+    if trend_rows is not None:
+        trend_rows = list(trend_rows)
+    elif interval == "4h":
+        trend_rows = backtest._fetch_history(symbol, "1d", min(1500, max(500, bars)))
+    elif interval == "1d":
+        trend_rows = rows
+    else:
+        trend_rows = backtest._fetch_history(symbol, "4h", max(500, bars // 4))
+
+    if btc_trend_rows is not None:
+        btc_trend_rows = list(btc_trend_rows)
+    elif interval in ("4h", "1d"):
+        btc_trend_rows = backtest._fetch_history("BTC", "1d", min(1500, max(500, bars)))
+    else:
+        btc_trend_rows = trend_rows if str(symbol).upper() == "BTC" else backtest._fetch_history("BTC", "4h", max(500, bars // 4))
+    if len(rows) < int(wf_cfg.get("walk_forward_min_train_bars", DEFAULT_MIN_TRAIN_BARS)) + int(wf_cfg.get("walk_forward_test_bars", DEFAULT_TEST_BARS)):
         return {"symbol": symbol, "interval": interval, "report": None, "reason": "insufficient_history"}
 
+    iv_def = backtest.interval_risk_defaults(interval, cfg)
     min_vol_x = float(cfg.get("buy_min_vol_x", 1.15 if legacy_mode else 1.05))
     min_potential = float(cfg.get("signal_min_potential_pct", 5.0 if legacy_mode else 1.2))
-    max_potential = float(cfg.get("signal_max_potential_pct", 80.0 if legacy_mode else 25.0))
+    max_potential = float(cfg.get("signal_max_potential_pct", 80.0 if legacy_mode else 40.0))
     min_score = float(cfg.get("signal_min_score", 55.0 if legacy_mode else 58.0))
     min_rr = float(cfg.get("signal_min_rr", 1.5 if legacy_mode else 1.4))
     require_retest = bool(cfg.get("signal_require_retest", False)) and not legacy_mode
-    require_cvd = bool(cfg.get("signal_require_cvd", True)) and not legacy_mode
-    max_stop_pct = float(cfg.get("max_stop_pct", backtest.MAX_STOP_PCT))
-    max_atr_pct = float(cfg.get("absorption_max_atr_pct", 0.022) or 0.022)
-    min_body_ratio = float(cfg.get("absorption_min_body_ratio", 0.55) or 0.55)
+    require_cvd = bool(iv_def["require_cvd"]) and not legacy_mode
+    max_stop_pct = iv_def["max_stop_pct"]
+    max_atr_pct = iv_def["max_atr_pct"]
+    min_body_ratio = iv_def["min_body_ratio"]
+    rsi_max = iv_def["rsi_max"]
     max_upper_wick = float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30)
     min_ema20_atr = float(cfg.get("absorption_min_ema20_atr", -2.5))
     horizon = int(backtest.HORIZON_BARS.get(interval, 48))
@@ -311,6 +345,7 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
             btc_trend_rows=eligible_btc,
             max_atr_pct=max_atr_pct, min_body_ratio=min_body_ratio,
             max_upper_wick=max_upper_wick, min_ema20_atr=min_ema20_atr,
+            rsi_max=rsi_max,
         )
 
     def outcome_fn(i, signal, all_rows):
@@ -329,7 +364,7 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
     return {
         "symbol": symbol,
         "interval": interval,
-        "report": run_walk_forward(rows, signal_fn, outcome_fn, cfg),
+        "report": run_walk_forward(rows, signal_fn, outcome_fn, wf_cfg),
     }
 
 
@@ -394,7 +429,7 @@ def run_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     if not bool(cfg.get("walk_forward_enabled", True)):
         return {"enabled": False}
     symbols = [str(x).upper() for x in (cfg.get("backtest_symbols") or ["BTC", "ETH", "SOL"])]
-    intervals = [x for x in (cfg.get("backtest_intervals") or ("5m", "15m", "1h")) if x in ("5m", "15m", "1h")]
+    intervals = [x for x in (cfg.get("backtest_intervals") or ("5m", "15m", "1h", "4h", "1d")) if x in ("5m", "15m", "1h", "4h", "1d")]
     results = [run_symbol(symbol, interval, cfg) for symbol in symbols for interval in intervals]
     all_trades = [
         trade

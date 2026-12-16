@@ -300,6 +300,54 @@ class HighPrecisionGatesTests(unittest.TestCase):
             hist=hist, atr=1.5, taker_buy_ratio=0.58, ema20=106.0,
         ))
 
+    def test_swing_4h_1d_profiles_and_sl_caps(self):
+        self.assertIn("swing_4h", signals.STRATEGY_PROFILES)
+        self.assertIn("swing_1d", signals.STRATEGY_PROFILES)
+        p15 = signals._interval_params("15m")
+        p4h = signals._interval_params("4h")
+        p1d = signals._interval_params("1d")
+        self.assertLessEqual(p15["max_stop_pct"], 0.035)
+        self.assertEqual(p4h["max_stop_pct"], 0.055)
+        self.assertEqual(p1d["max_stop_pct"], 0.085)
+        self.assertTrue(p15["require_cvd"])
+        self.assertFalse(p4h["require_cvd"])
+        self.assertFalse(p1d["require_cvd"])
+        self.assertEqual(signals._higher_trend_interval("4h"), "1d")
+        self.assertEqual(signals._higher_trend_interval("1d"), "1d")
+
+    def test_swing_signal_message_trend_timeframes(self):
+        base = {
+            "coin": "ETH", "entry": 2000.0, "stop": 1880.0,
+            "t1": 2060.0, "t2": 2120.0, "t3": 2200.0,
+            "trend_4h": "BULLISH", "market_regime": "BULLISH",
+            "risk_pct": 6.0, "potential_pct": 10.0, "rr": 1.67,
+        }
+        msg_4h = "\n".join(scanner._signal_message({**base, "interval": "4h"}))
+        self.assertIn("SPOT BUY · $ETH</b> (4h)", msg_4h)
+        self.assertIn("1d BULLISH · Market BULLISH", msg_4h)
+        msg_1d = "\n".join(scanner._signal_message({**base, "interval": "1d"}))
+        self.assertIn("SPOT BUY · $ETH</b> (1d)", msg_1d)
+        self.assertIn("1d BULLISH · Market BULLISH", msg_1d)
+
+    def test_swing_1d_position_uses_extended_expiry(self):
+        from datetime import datetime, timedelta, timezone
+        old_ts = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat(timespec="seconds")
+        pos_1d = {
+            "position_id": "p1d", "coin": "BTC", "interval": "1d", "status": "open",
+            "entry": 100.0, "entry_ts": old_ts, "sl": 91.5, "tp1": 105.0, "tp2": 110.0, "tp3": 115.0,
+            "notification_enabled": True, "notification_version": 2,
+        }
+        saved = []
+        with patch.object(position_status.position_state, "migrate_positions", return_value=0), \
+             patch.object(position_status.positions, "load", return_value=[dict(pos_1d)]), \
+             patch.object(position_status.positions, "save", side_effect=saved.append), \
+             patch.object(position_status.positions, "_public_price", return_value=101.0), \
+             patch.object(position_status, "_load_notifications", return_value={}):
+            position_status.run_cycle("tok", "cid", {"position_expiry_days": 14, "swing_1d_expiry_days": 30})
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(len(saved[0]), 1)
+        self.assertEqual(saved[0][0]["status"], "open")
+
 
 if __name__ == "__main__":
     unittest.main()
