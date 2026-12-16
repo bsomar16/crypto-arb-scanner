@@ -175,3 +175,76 @@ def assess_candidate(coin, open_positions, cfg):
         else ("correlation hard limit exceeded" if blocked else "no correlation risk block")
     )
     return profile
+
+
+def filter_correlated_batch(ranked, open_positions, cfg, returns_provider=None):
+    """Filter ranked BUY candidates to prevent correlated altcoin bursts and cap per-run alerts.
+
+    Checks pairwise return correlation against both currently open positions and
+    already-accepted signals in this batch. Fails open if returns are unavailable.
+    """
+    if not ranked:
+        return [], []
+    max_per_run = max(1, int(cfg.get("max_buy_signals_per_run", 2) or 2))
+    threshold = float(cfg.get("max_pairwise_correlation", 0.75) or 0.75)
+    max_cluster_pos = max(1, int(cfg.get("max_cluster_positions", 1) or 1))
+    lookback = int(cfg.get("correlation_lookback_bars", 72) or 72)
+    interval = str(cfg.get("correlation_interval", "1h") or "1h")
+    hard_block = bool(cfg.get("correlation_risk_hard_block", True))
+
+    open_coins = []
+    for p in open_positions or []:
+        if p.get("status") == "open":
+            c = str(p.get("coin", "")).upper()
+            if c and c not in open_coins:
+                open_coins.append(c)
+
+    all_coins = list(open_coins)
+    for r in ranked:
+        c = str(r.get("coin", "")).upper()
+        if c and c not in all_coins:
+            all_coins.append(c)
+
+    fetch_fn = returns_provider or (lambda sym: _returns(sym, interval, lookback))
+    workers = max(2, min(12, int(cfg.get("correlation_workers", 8) or 8)))
+    if len(all_coins) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            returns = dict(ex.map(lambda c: (c, fetch_fn(c)), all_coins))
+    else:
+        returns = {c: fetch_fn(c) for c in all_coins}
+
+    selected = []
+    blocked = []
+    for candidate in ranked:
+        coin = str(candidate.get("coin", "")).upper()
+        if not coin:
+            continue
+        if len(selected) >= max_per_run:
+            row = dict(candidate)
+            row["burst_blocked_reason"] = "max_buy_signals_per_run"
+            blocked.append(row)
+            continue
+
+        if hard_block:
+            existing_pool = open_coins + [str(s.get("coin", "")).upper() for s in selected]
+            cand_ret = returns.get(coin)
+            correlated_hits = []
+            if cand_ret:
+                for other in existing_pool:
+                    if other == coin:
+                        continue
+                    other_ret = returns.get(other)
+                    if other_ret:
+                        corr = _corr(cand_ret, other_ret)
+                        if corr >= threshold:
+                            correlated_hits.append((other, round(corr, 3)))
+            if len(correlated_hits) >= max_cluster_pos:
+                row = dict(candidate)
+                row["burst_blocked_reason"] = "correlation_cluster_cap"
+                row["exposure_conflicts"] = [{"coin": o, "correlation": c} for o, c in correlated_hits]
+                blocked.append(row)
+                continue
+
+        selected.append(candidate)
+
+    return selected, blocked

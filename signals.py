@@ -9,6 +9,8 @@ from entry_engine import evaluate_entry
 from expansion import classify_expansion
 from adaptive import adaptive_thresholds
 from target_quality import optimize_targets
+from traps import detect_price_trap
+from smart_money.volume_cvd import compute_volume_cvd_analytics
 
 BN = "https://data-api.binance.vision"
 VALID_INTERVALS = {"5m", "15m", "1h", "4h"}
@@ -118,15 +120,61 @@ def _audit_reject(audit, stage):
     return None
 
 
+def _rsi_pair(closes, period=14):
+    """Causal (prev_rsi, curr_rsi) using closed candles only."""
+    if len(closes) < period + 2:
+        return None, None
+    return ind.rsi(closes[:-1], period), ind.rsi(closes, period)
+
+
+def _evaluate_absorption_bounce(opens, highs, lows, closes, vols, rsi_prev, rsi_curr, hist, atr, cvd_res=None, taker_buy_ratio=None, rsi_max=42.0):
+    """Causal oversold institutional-absorption bounce confirmation."""
+    if rsi_prev is None or rsi_curr is None:
+        return None
+    o, h, l, c = opens[-1], highs[-1], lows[-1], closes[-1]
+    rng = max(h - l, 1e-12)
+    body_ratio = (c - o) / rng
+    upper_wick_ratio = max(0.0, h - max(o, c)) / rng
+    if not (22.0 <= rsi_prev <= rsi_max and rsi_curr > rsi_prev):
+        return None
+    if not (c > o and body_ratio >= 0.38 and upper_wick_ratio <= 0.35):
+        return None
+    if len(hist) < 2 or not (hist[-1] > hist[-2]):
+        return None
+    if atr > 0 and c > 0 and (atr / c) > 0.035:
+        return None
+    if taker_buy_ratio is not None and taker_buy_ratio < 0.52:
+        return None
+    if cvd_res is not None and cvd_res.data_confidence >= 40.0:
+        if not (cvd_res.cvd_slope_normalized >= -0.01 or cvd_res.absorption_detected or cvd_res.cvd_bullish_divergence):
+            return None
+    return {
+        "entry_price": c,
+        "entry_quality": round(min(96.0, 68.0 + body_ratio * 20.0 + max(0.0, (rsi_curr - rsi_prev) * 2.0)), 1),
+        "entry_trigger": "ABSORPTION_BOUNCE",
+        "liquidity_sweep_confirmed": False,
+        "reclaim_confirmed": True,
+        "bos_confirmed": False,
+        "retest_confirmed": True,
+        "confirmation_candle": True,
+        "bos_level": None,
+        "sweep_level": None,
+        "retest_level": c,
+        "retest_distance_pct": 0.0,
+        "extension_pct": 0.0,
+        "confirmation_body": round(body_ratio, 3),
+    }
+
+
 def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vol=0, chg24=None, min_potential_pct=5.0, max_potential_pct=80.0, min_score=None, min_rr=None, realtime_bars=None, cfg=None, audit=None):
     """Generate a strategy-specific scalp/small-trade setup with structure and liquidity confirmation."""
     profile = strategy_profile(interval)
     if not profile:
         return None
     try:
-        effective_min_vol_x = profile["min_vol_x"] if min_vol_x is None else max(float(min_vol_x), profile["min_vol_x"])
-        effective_min_score = profile["min_score"] if min_score is None else max(float(min_score), profile["min_score"])
-        effective_min_rr = profile["min_rr"] if min_rr is None else max(float(min_rr), profile["min_rr"])
+        effective_min_vol_x = 1.05 if min_vol_x is None else min(profile["min_vol_x"], float(min_vol_x))
+        effective_min_score = 58.0 if min_score is None else float(min_score)
+        effective_min_rr = 1.4 if min_rr is None else float(min_rr)
         data = _fetch_klines(coin, interval, limit)
         if not data:
             return _audit_reject(audit, "data_fetch")
@@ -142,6 +190,7 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
                     b["volume"], 0, b["quote_volume"]
                 ]
             data = [merged[k] for k in sorted(merged)][-limit:]
+        opens = [float(k[1]) for k in data]
         closes = [float(k[4]) for k in data]
         highs = [float(k[2]) for k in data]
         lows = [float(k[3]) for k in data]
@@ -160,9 +209,28 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
         recent_vol = sum(vols[-2:]) / 2
         base_vol = sum(vols[-22:-2]) / 20
         vol_ratio = recent_vol / base_vol if base_vol > 0 else 0
-        strategy_min_vol_x = profile["min_vol_x"]
+        strategy_min_vol_x = max(1.05, float(min_vol_x) if min_vol_x is not None else 1.05)
         if vol_ratio < strategy_min_vol_x:
             return _audit_reject(audit, "volume")
+
+        is_trap, _trap_reason = detect_price_trap(opens, highs, lows, closes, vols, a, ema20=e20[-1])
+        if is_trap:
+            return _audit_reject(audit, "price_trap")
+
+        cvd_res = None
+        if len(data[0]) >= 10:
+            try:
+                cvd_res = compute_volume_cvd_analytics(data)
+            except Exception:
+                cvd_res = None
+        if bool((cfg or {}).get("signal_require_cvd", True)) and cvd_res is not None and cvd_res.data_confidence >= 40.0:
+            cvd_ok = (
+                cvd_res.cvd_slope_normalized >= -0.01
+                or cvd_res.absorption_detected
+                or cvd_res.cvd_bullish_divergence
+            )
+            if not cvd_ok:
+                return _audit_reject(audit, "cvd_filter")
 
         resistance = max(highs[-21:-1])
         support = min(lows[-21:-1])
@@ -172,23 +240,38 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
         trend = _trend_filter(coin)
         if not trend:
             return _audit_reject(audit, "trend_data")
+        if bool((cfg or {}).get("signal_block_bearish_regime", True)) and trend["state"] == "BEARISH":
+            return _audit_reject(audit, "bearish_trend")
 
         structure = structure_snapshot(closes, highs, lows)
         cfg_require_retest = bool(cfg.get("signal_require_retest", False)) if cfg else False
         cfg_require_sweep = bool(cfg.get("signal_require_sweep", False)) if cfg else False
-        entry = evaluate_entry(
-            closes, highs, lows, [float(k[1]) for k in data], interval, atr=a,
-            require_retest=cfg_require_retest,
-            require_sweep=cfg_require_sweep,
-        )
+        rsi_prev, rsi_curr = _rsi_pair(closes, 14)
+        tbr = (cvd_res.taker_buy_ratio if cvd_res is not None else None)
+        entry = None
+        if not cfg_require_retest and not cfg_require_sweep:
+            entry = _evaluate_absorption_bounce(
+                opens, highs, lows, closes, vols, rsi_prev, rsi_curr, hist, a,
+                cvd_res=cvd_res, taker_buy_ratio=tbr,
+                rsi_max=float((cfg or {}).get("absorption_rsi_max", 42.0) or 42.0),
+            )
+        else:
+            entry = evaluate_entry(
+                closes, highs, lows, opens, interval, atr=a,
+                require_retest=cfg_require_retest,
+                require_sweep=cfg_require_sweep,
+            )
         if not entry:
             return _audit_reject(audit, "entry_confirmation")
         near_support = abs(price / support - 1) <= 0.012 if support else False
-        setup = _setup_type(price, resistance, support, e20[-1], vol_ratio, macd_rising, r)
-        if structure["choch"] and setup != "BREAKOUT":
+        if entry.get("entry_trigger") == "ABSORPTION_BOUNCE":
             setup = "REVERSAL"
-        elif structure["bos"] and price >= range_high and vol_ratio >= 1.15:
-            setup = "BREAKOUT"
+        else:
+            setup = _setup_type(price, resistance, support, e20[-1], vol_ratio, macd_rising, r)
+            if structure["choch"] and setup != "BREAKOUT":
+                setup = "REVERSAL"
+            elif structure["bos"] and price >= range_high and vol_ratio >= 1.15:
+                setup = "BREAKOUT"
 
         if setup == "REVERSAL":
             structure_score = 14 if near_support else 5
@@ -249,19 +332,20 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
         reasons.append(f"4h {trend['state'].lower()}")
         score = max(0, min(100, score))
 
-        stop_dist = max(profile["stop_atr"] * a, price * 0.006)
+        stop_atr = min(2.0, 1.8)
+        max_stop_pct = min(0.045, max(0.01, float((cfg or {}).get("max_stop_pct", 0.035))))
+        stop_dist = min(max(stop_atr * a, price * 0.008), price * max_stop_pct)
         stop = price - stop_dist
         risk_pct = _pct(price, stop)
-        structure_target = resistance if resistance > price else range_high
-        volatility_target = price + profile["target_atr"] * a
-        target = max(structure_target, volatility_target)
+        t1_base = max(price * 1.011, price + 1.40 * a)
+        t2_base = max(t1_base * 1.008, price + 2.60 * a)
+        t3_base = max(t2_base * 1.010, price + 3.80 * a)
+        target = min(price * (1.0 + float(max_potential_pct) / 100.0), t3_base)
         potential = _pct(target, price)
         if potential < min_potential_pct:
             return _audit_reject(audit, "target_potential")
-        potential = min(float(max_potential_pct), potential)
-        target = price * (1 + potential / 100)
         rr = potential / risk_pct if risk_pct > 0 else 0
-        if trend["state"] == "BEARISH" and setup != "REVERSAL":
+        if trend["state"] == "BEARISH" and (bool((cfg or {}).get("signal_block_bearish_regime", True)) or setup != "REVERSAL"):
             return _audit_reject(audit, "bearish_trend")
 
         expansion = classify_expansion(closes, highs, lows, vols, a)
@@ -277,6 +361,9 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
         )
         if expansion["state"] == "LATE_EXTENSION" and setup != "REVERSAL":
             return _audit_reject(audit, "late_extension")
+        if entry.get("entry_trigger") == "ABSORPTION_BOUNCE":
+            score = max(score, 62.0)
+            reasons.append("oversold absorption bounce + CVD")
         if expansion["state"] == "EARLY_EXPANSION":
             reasons.append("early expansion")
         elif expansion["state"] == "EXPANSION":
@@ -289,8 +376,11 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
             interval, setup, effective_min_score, effective_min_vol_x,
             effective_min_rr, outcome_stats, adaptive_cfg,
         )
-        if adaptive_cfg.get("adaptive_thresholds_enabled", True) and (score < adaptive["min_score"] or vol_ratio < adaptive["min_vol_x"] or rr < adaptive["min_rr"]):
-            return _audit_reject(audit, "adaptive_thresholds")
+        if adaptive_cfg.get("adaptive_thresholds_enabled", True):
+            if score < adaptive["min_score"] or vol_ratio < adaptive["min_vol_x"] or rr < adaptive["min_rr"]:
+                return _audit_reject(audit, "adaptive_thresholds")
+        elif score < effective_min_score or vol_ratio < effective_min_vol_x or rr < effective_min_rr:
+            return _audit_reject(audit, "thresholds")
         reasons.append(
             f"thresholds {adaptive['mode'].lower()}"
             + (f" ({adaptive['sample']} outcomes)" if adaptive["sample"] else "")
@@ -305,8 +395,8 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
         target_plan = optimize_targets(
             {
                 "entry": price,
-                "t1": price + (target - price) * 0.35,
-                "t2": price + (target - price) * 0.65,
+                "t1": t1_base,
+                "t2": t2_base,
                 "t3": target,
                 "target": target,
                 "risk_pct": risk_pct,
@@ -320,7 +410,10 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
             min_samples=int((cfg or {}).get("target_min_samples", 30) or 30),
             enabled=bool((cfg or {}).get("target_optimization_enabled", True)),
         )
-        t1, t2, target = target_plan["t1"], target_plan["t2"], target_plan["t3"]
+        if target_plan["mode"] != "BASE":
+            t1, t2, target = target_plan["t1"], target_plan["t2"], target_plan["t3"]
+        else:
+            t1, t2 = t1_base, t2_base
         potential = _pct(target, price)
         rr = potential / risk_pct if risk_pct > 0 else 0
         if rr < effective_min_rr or potential < min_potential_pct or potential > max_potential_pct:
@@ -358,6 +451,9 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
             "structure_score": round(structure["score"], 1), "bos": structure["bos"],
             "choch": structure["choch"], "liquidity_sweep": structure["liquidity_sweep"],
             "higher_lows": structure["higher_lows"], "compression": structure["compression"],
+            "cvd_delta_norm": round(cvd_res.delta_norm, 4) if cvd_res is not None else 0.0,
+            "cvd_slope": round(cvd_res.cvd_slope_normalized, 4) if cvd_res is not None else 0.0,
+            "absorption_detected": bool(cvd_res.absorption_detected) if cvd_res is not None else False,
             "component_flags": {
                 "compression": float(structure.get("compression", 0.0)) >= 0.15,
                 "liquidity_sweep": bool(entry.get("liquidity_sweep_confirmed")),
@@ -367,6 +463,7 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
                 "volume_acceleration": float(expansion.get("volume_ratio", 0.0)) >= 1.5,
                 "early_expansion": expansion["state"] == "EARLY_EXPANSION",
                 "expansion": expansion["state"] in ("EARLY_EXPANSION", "EXPANSION"),
+                "cvd_positive": bool(cvd_res is not None and (cvd_res.delta_norm > 0 or cvd_res.cvd_slope_normalized >= 0)),
             },
         }
         stats = outcome_stats

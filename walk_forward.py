@@ -150,6 +150,34 @@ def evaluate_windows(
         vals = [bool((t.get("milestones") or {}).get(str(pct))) for t in all_trades]
         milestone_rates[str(pct)] = sum(vals) / len(vals) * 100.0 if vals else 0.0
 
+    def _trade_metrics(items):
+        rets = [float(t["ret_pct"]) for t in items if t.get("ret_pct") is not None]
+        if not rets:
+            return {"profit_factor": None, "net_expectancy_pct": None, "avg_win_pct": None, "avg_loss_pct": None, "max_drawdown_pct": 0.0}
+        pos_rets = [r for r in rets if r > 0]
+        neg_rets = [r for r in rets if r <= 0]
+        gw = sum(pos_rets)
+        gl = abs(sum(neg_rets))
+        pf = (gw / gl) if gl > 0 else (float("inf") if gw > 0 else 0.0)
+        eq = 0.0
+        peak = 0.0
+        mdd = 0.0
+        for r in rets:
+            eq += r
+            if eq > peak:
+                peak = eq
+            mdd = max(mdd, peak - eq)
+        return {
+            "profit_factor": round(pf, 3) if pf != float("inf") else None,
+            "net_expectancy_pct": round(sum(rets) / len(rets), 4),
+            "avg_win_pct": round(mean(pos_rets), 3) if pos_rets else None,
+            "avg_loss_pct": round(mean(neg_rets), 3) if neg_rets else None,
+            "max_drawdown_pct": round(mdd, 2),
+        }
+
+    metrics = _trade_metrics(all_trades)
+    span_weeks = max(1e-9, ((data[windows[-1]["test_end"] - 1][0] - data[windows[0]["test_start"]][0]) / 1000.0) / (7 * 86400)) if windows and len(data) else 0.0
+
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "method": "fixed-length rolling walk-forward",
@@ -170,6 +198,12 @@ def evaluate_windows(
             "losses": losses,
             "expired": sum(str(t.get("outcome", "")).upper() == "EXPIRED" for t in all_trades),
             "win_pct": wins / len(closed) * 100.0 if closed else None,
+            "profit_factor": metrics["profit_factor"],
+            "net_expectancy_pct": metrics["net_expectancy_pct"],
+            "avg_win_pct": metrics["avg_win_pct"],
+            "avg_loss_pct": metrics["avg_loss_pct"],
+            "max_drawdown_pct": metrics["max_drawdown_pct"],
+            "signals_per_week": round(len(all_trades) / span_weeks, 2) if span_weeks > 0 else None,
             "avg_mfe_pct": avg("mfe_pct"),
             "avg_mae_pct": avg("mae_pct"),
             "milestone_rates": milestone_rates,
@@ -212,20 +246,28 @@ def summarize_by_regime(trades: Sequence[dict[str, Any]]) -> dict[str, dict[str,
     for regime, items in buckets.items():
         closed = [t for t in items if str(t.get("outcome", "")).upper() in ("WIN", "LOSS")]
         wins = sum(str(t.get("outcome", "")).upper() == "WIN" for t in closed)
+        rets = [float(t["ret_pct"]) for t in items if t.get("ret_pct") is not None]
+        gw = sum(r for r in rets if r > 0)
+        gl = abs(sum(r for r in rets if r <= 0))
         mfe = [float(t["mfe_pct"]) for t in items if t.get("mfe_pct") is not None]
         mae = [float(t["mae_pct"]) for t in items if t.get("mae_pct") is not None]
         result[regime] = {"signals": len(items), "closed": len(closed), "wins": wins,
                           "losses": len(closed)-wins,
                           "win_pct": wins / len(closed) * 100.0 if closed else None,
+                          "profit_factor": round(gw / gl, 3) if gl > 0 else (None if gw == 0 else 999.0),
+                          "net_expectancy_pct": round(mean(rets), 4) if rets else None,
                           "avg_mfe_pct": mean(mfe) if mfe else None,
                           "avg_mae_pct": mean(mae) if mae else None}
     return result
 
-def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Run the existing closed-candle signal rules through walk-forward windows.
+def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
+               rows: Sequence[Sequence[Any]] | None = None,
+               trend_rows: Sequence[Sequence[Any]] | None = None,
+               btc_trend_rows: Sequence[Sequence[Any]] | None = None,
+               legacy_mode: bool = False) -> dict[str, Any]:
+    """Run the closed-candle signal rules through walk-forward windows.
 
-    This adapter intentionally uses backtest._signal_at/_evaluate so the
-    historical entry/exit semantics stay identical to the normal backtest.
+    Enforces non-overlapping positions within each test window.
     """
     import backtest
 
@@ -234,28 +276,40 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None) ->
                       int(cfg.get("walk_forward_train_bars", DEFAULT_TRAIN_BARS))
                       + int(cfg.get("walk_forward_test_bars", DEFAULT_TEST_BARS))
                       + int(cfg.get("walk_forward_step_bars", DEFAULT_STEP_BARS)) * int(cfg.get("walk_forward_max_windows", DEFAULT_MAX_WINDOWS))))
-    rows = backtest._fetch_history(symbol, interval, bars)
-    trend_rows = backtest._fetch_history(symbol, "4h", max(500, bars // 8))
+    rows = list(rows) if rows is not None else backtest._fetch_history(symbol, interval, bars)
+    trend_rows = list(trend_rows) if trend_rows is not None else backtest._fetch_history(symbol, "4h", max(500, bars // 4))
+    btc_trend_rows = list(btc_trend_rows) if btc_trend_rows is not None else (trend_rows if str(symbol).upper() == "BTC" else backtest._fetch_history("BTC", "4h", max(500, bars // 4)))
     if len(rows) < int(cfg.get("walk_forward_min_train_bars", DEFAULT_MIN_TRAIN_BARS)) + int(cfg.get("walk_forward_test_bars", DEFAULT_TEST_BARS)):
         return {"symbol": symbol, "interval": interval, "report": None, "reason": "insufficient_history"}
 
-    min_vol_x = float(cfg.get("buy_min_vol_x", 1.15))
-    min_potential = float(cfg.get("signal_min_potential_pct", 5.0))
-    max_potential = float(cfg.get("signal_max_potential_pct", 80.0))
-    min_score = float(cfg.get("signal_min_score", 55.0))
-    min_rr = float(cfg.get("signal_min_rr", 1.5))
+    min_vol_x = float(cfg.get("buy_min_vol_x", 1.15 if legacy_mode else 1.05))
+    min_potential = float(cfg.get("signal_min_potential_pct", 5.0 if legacy_mode else 1.2))
+    max_potential = float(cfg.get("signal_max_potential_pct", 80.0 if legacy_mode else 25.0))
+    min_score = float(cfg.get("signal_min_score", 55.0 if legacy_mode else 58.0))
+    min_rr = float(cfg.get("signal_min_rr", 1.5 if legacy_mode else 1.4))
+    require_retest = bool(cfg.get("signal_require_retest", False)) and not legacy_mode
+    require_cvd = bool(cfg.get("signal_require_cvd", True)) and not legacy_mode
+    max_stop_pct = float(cfg.get("max_stop_pct", backtest.MAX_STOP_PCT))
     horizon = int(backtest.HORIZON_BARS.get(interval, 48))
+    next_allowed_i = {"idx": -1}
 
     def signal_fn(i, train, all_rows):
+        if i < next_allowed_i["idx"]:
+            return None
         signal_ts = all_rows[i][0]
-        eligible_trend = [x for x in trend_rows if x[0] <= signal_ts]
+        eligible_trend = [x for x in trend_rows if x[0] <= signal_ts][-120:]
+        eligible_btc = [x for x in btc_trend_rows if x[0] <= signal_ts][-120:] if not legacy_mode else None
         return backtest._signal_at(
             all_rows, i, interval, min_vol_x, min_potential,
-            max_potential, min_score, min_rr, eligible_trend
+            max_potential, min_score, min_rr, eligible_trend,
+            require_retest=require_retest, require_cvd=require_cvd,
+            max_stop_pct=max_stop_pct, legacy_mode=legacy_mode,
+            btc_trend_rows=eligible_btc,
         )
 
     def outcome_fn(i, signal, all_rows):
-        result = backtest._evaluate(all_rows, i, signal, horizon)
+        result = backtest._evaluate(all_rows, i, signal, horizon, legacy_mode=legacy_mode)
+        next_allowed_i["idx"] = max(i + 1, int(result["exit_i"]) + 1)
         result = dict(result)
         result["timestamp"] = signal.get("timestamp")
         result["setup_type"] = signal.get("setup_type")
@@ -273,6 +327,61 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None) ->
     }
 
 
+def summarize_intervals(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Compute true per-interval OOS metrics and combined weekly signal rate."""
+    from statistics import median
+
+    by_interval: dict[str, list[dict[str, Any]]] = {}
+    for res in results or []:
+        rep = res.get("report")
+        if not rep or not (rep.get("windows") or []):
+            continue
+        inv = str(res.get("interval") or "UNKNOWN")
+        by_interval.setdefault(inv, []).append(res)
+
+    intervals_out: dict[str, dict[str, Any]] = {}
+    combined_rate = 0.0
+    for inv, items in sorted(by_interval.items()):
+        trades: list[dict[str, Any]] = []
+        spans: list[float] = []
+        for item in items:
+            windows = (item.get("report") or {}).get("windows") or []
+            if not windows:
+                continue
+            t0 = windows[0].get("test_start_ts")
+            t1 = windows[-1].get("test_end_ts")
+            if t0 is not None and t1 is not None and int(t1) > int(t0):
+                spans.append((int(t1) - int(t0)) / 1000.0 / (7.0 * 86400.0))
+            for w in windows:
+                trades.extend(w.get("trades") or [])
+
+        span_weeks = round(median(spans), 2) if spans else 0.0
+        sig_rate = round(len(trades) / span_weeks, 2) if span_weeks > 0 else 0.0
+        combined_rate += sig_rate
+        closed = [t for t in trades if str(t.get("outcome", "")).upper() in ("WIN", "LOSS")]
+        wins = sum(str(t.get("outcome", "")).upper() == "WIN" for t in closed)
+        rets = [float(t["ret_pct"]) for t in trades if t.get("ret_pct") is not None]
+        gw = sum(r for r in rets if r > 0)
+        gl = abs(sum(r for r in rets if r <= 0))
+        intervals_out[inv] = {
+            "symbols": len(items),
+            "signals": len(trades),
+            "closed": len(closed),
+            "wins": wins,
+            "losses": len(closed) - wins,
+            "win_pct": round(wins / len(closed) * 100.0, 2) if closed else None,
+            "profit_factor": round(gw / gl, 3) if gl > 0 else (None if gw == 0 else 999.0),
+            "net_expectancy_pct": round(mean(rets), 4) if rets else None,
+            "span_weeks": span_weeks,
+            "signals_per_week": sig_rate,
+        }
+
+    return {
+        "intervals": intervals_out,
+        "combined_signals_per_week": round(combined_rate, 2),
+    }
+
+
 def run_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
     """Run configured symbols/intervals and persist one aggregate report."""
     cfg = cfg or {}
@@ -287,11 +396,14 @@ def run_config(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
         for window in ((result.get("report") or {}).get("windows") or [])
         for trade in window.get("trades", [])
     ]
+    inv_summary = summarize_intervals(results)
     aggregate = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "method": "fixed-length rolling walk-forward",
         "outcome_source": "walk_forward",
         "results": results,
+        "interval_summary": inv_summary["intervals"],
+        "combined_signals_per_week": inv_summary["combined_signals_per_week"],
         "regime_summary": summarize_by_regime(all_trades),
     }
     path = str(cfg.get("walk_forward_stats_path", PATH))

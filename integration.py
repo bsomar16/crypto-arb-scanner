@@ -149,6 +149,8 @@ class SignalEnricher:
     
     def refresh_derivatives(self, symbols: List[str] = None):
         """Refresh derivatives data."""
+        if not bool(self.config.get("derivatives_enrichment_enabled", True)):
+            return
         now = datetime.now(timezone.utc).timestamp()
         if now - self._last_derivatives_fetch < self._derivatives_ttl:
             return

@@ -33,13 +33,15 @@ except ImportError:
 
 try:
     from sklearn.model_selection import TimeSeriesSplit
-    from sklearn.metrics import accuracy_score, precision_score, recall_score, roc_auc_score
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import accuracy_score, precision_score, recall_score, roc_auc_score, brier_score_loss
     from sklearn.preprocessing import StandardScaler
     SKLEARN_AVAILABLE = True
 except ImportError:
     SKLEARN_AVAILABLE = False
     TimeSeriesSplit = None
-    accuracy_score = precision_score = recall_score = roc_auc_score = None
+    LogisticRegression = None
+    accuracy_score = precision_score = recall_score = roc_auc_score = brier_score_loss = None
     StandardScaler = None
 
 from botutil import log, load_json, save_json
@@ -104,6 +106,7 @@ class MLClassifier:
         self.model_type = model_type
         self.model = None
         self.scaler = StandardScaler() if StandardScaler is not None else None
+        self.calibrator = None
         self.feature_importance = {}
         self.metadata = {
             "model_type": model_type,
@@ -189,19 +192,30 @@ class MLClassifier:
                 verbosity=-1
             )
         else:
-            # Fallback: sklearn RandomForest
+            # Fallback: sklearn HistGradientBoosting / RandomForest
             try:
-                from sklearn.ensemble import RandomForestClassifier
-                return RandomForestClassifier(
-                    n_estimators=200,
-                    max_depth=10,
-                    min_samples_split=10,
-                    min_samples_leaf=5,
+                from sklearn.ensemble import HistGradientBoostingClassifier
+                return HistGradientBoostingClassifier(
+                    max_iter=200,
+                    max_depth=5,
+                    learning_rate=0.05,
+                    min_samples_leaf=15,
+                    l2_regularization=1.0,
                     random_state=42,
-                    n_jobs=-1
                 )
             except ImportError:
-                return None
+                try:
+                    from sklearn.ensemble import RandomForestClassifier
+                    return RandomForestClassifier(
+                        n_estimators=200,
+                        max_depth=10,
+                        min_samples_split=10,
+                        min_samples_leaf=5,
+                        random_state=42,
+                        n_jobs=-1
+                    )
+                except ImportError:
+                    return None
     
     def extract_features(self, signal: Dict) -> Optional[np.ndarray]:
         """Extract feature vector from signal dict."""
@@ -287,9 +301,14 @@ class MLClassifier:
             features["oi_change_24h"] = float(signal.get("oi_change_24h", 0))
             features["liquidation_ratio"] = float(signal.get("liquidation_ratio", 0))
             
-            # Session
-            ts = signal.get("candle_open_time", int(datetime.now(timezone.utc).timestamp()))
-            dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+            # Session (handle both milliseconds and seconds timestamps safely)
+            raw_ts = signal.get("candle_open_time")
+            if raw_ts is None or float(raw_ts or 0) <= 0:
+                ts_sec = datetime.now(timezone.utc).timestamp()
+            else:
+                ts_val = float(raw_ts)
+                ts_sec = ts_val / 1000.0 if ts_val > 1e11 else ts_val
+            dt = datetime.fromtimestamp(ts_sec, tz=timezone.utc)
             features["hour_of_day"] = float(dt.hour)
             features["day_of_week"] = float(dt.weekday())
             features["is_asian_session"] = 1.0 if 0 <= dt.hour < 8 else 0.0
@@ -313,14 +332,14 @@ class MLClassifier:
             return None
     
     def prepare_training_data(self, signal_history_path: str = "state/signal_history.jsonl") -> Tuple[np.ndarray, np.ndarray]:
-        """Prepare training data from signal history."""
-        X, y = [], []
-        
+        """Prepare strictly chronologically sorted training data from signal history."""
+        samples = []
+
         try:
             signals_by_id = {}
             outcomes_by_id = {}
-            
-            with open(signal_history_path, "r") as f:
+
+            with open(signal_history_path, "r", encoding="utf-8") as f:
                 for line in f:
                     try:
                         record = json.loads(line)
@@ -330,98 +349,140 @@ class MLClassifier:
                             outcomes_by_id[record.get("id")] = record
                     except json.JSONDecodeError:
                         continue
-            
-            # Match signals with outcomes
+
             for sig_id, signal in signals_by_id.items():
                 outcome = outcomes_by_id.get(sig_id)
                 if not outcome:
                     continue
-                
-                outcome_val = outcome.get("outcome", "").upper()
+
+                outcome_val = str(outcome.get("outcome", "")).upper()
                 if outcome_val not in ("WIN", "LOSS"):
                     continue
-                
+
                 feat_vec = self.extract_features(signal)
                 if feat_vec is not None:
-                    X.append(feat_vec.flatten())
-                    y.append(1 if outcome_val == "WIN" else 0)
-            
-            log("ML", f"Prepared {len(X)} training samples ({sum(y)} wins, {len(y)-sum(y)} losses)")
+                    raw_ct = float(signal.get("candle_open_time") or 0.0)
+                    ts_sec = (raw_ct / 1000.0) if raw_ct > 1e11 else raw_ct
+                    if ts_sec <= 0.0:
+                        try:
+                            ts_sec = datetime.fromisoformat(str(signal.get("ts", "")).replace("Z", "+00:00")).timestamp()
+                        except Exception:
+                            ts_sec = 0.0
+                    samples.append((ts_sec, feat_vec.flatten(), 1 if outcome_val == "WIN" else 0))
+
+            # Strictly chronological sort (zero shuffle / zero future ordering bias)
+            samples.sort(key=lambda item: item[0])
+            X = [s[1] for s in samples]
+            y = [s[2] for s in samples]
+            log("ML", f"Prepared {len(X)} chronological training samples ({sum(y)} wins, {len(y)-sum(y)} losses)")
             return np.array(X), np.array(y)
-            
+
         except Exception as e:
             log("ML", f"Training data preparation error: {e}")
             return np.array([]), np.array([])
-    
-    def train(self, X: np.ndarray, y: np.ndarray, 
-              validation_split: float = 0.2) -> Dict:
-        """Train the model with time-series cross-validation."""
-        if not SKLEARN_AVAILABLE or self.scaler is None:
+
+    def train(self, X: np.ndarray, y: np.ndarray,
+              validation_split: float = 0.2, embargo_samples: Optional[int] = None) -> Dict:
+        """Train with purged/embargoed walk-forward CV and out-of-sample probability calibration."""
+        if not SKLEARN_AVAILABLE or StandardScaler is None:
             return {"error": "scikit-learn is required for training"}
-        if len(X) < 50:
-            return {"error": "Insufficient training data (min 50 samples)"}
-        
-        # Scale features
-        X_scaled = self.scaler.fit_transform(X)
-        
-        # Time-series split (no shuffle)
-        n_splits = 5
+        min_samples = int(self.config.get("ml_min_samples", 50) or 50)
+        if len(X) < max(50, min_samples):
+            return {"error": f"Insufficient training data (min {max(50, min_samples)} samples)"}
+
+        n_samples = len(X)
+        embargo = max(3, int(n_samples * 0.02)) if embargo_samples is None else max(0, int(embargo_samples))
+        n_splits = min(5, max(2, n_samples // 25))
         tscv = TimeSeriesSplit(n_splits=n_splits)
-        
-        # Create model
-        self.model = self._create_model()
-        
+
         cv_scores = {"accuracy": [], "precision": [], "recall": [], "auc": []}
-        
-        for fold, (train_idx, val_idx) in enumerate(tscv.split(X_scaled)):
-            X_train, X_val = X_scaled[train_idx], X_scaled[val_idx]
+        oos_probs = []
+        oos_targets = []
+
+        for fold, (train_idx, val_idx) in enumerate(tscv.split(X)):
+            # Purge/embargo tail of training window before validation start
+            if embargo > 0 and len(train_idx) > embargo + 15:
+                train_idx = train_idx[:-embargo]
+            X_train, X_val = X[train_idx], X[val_idx]
             y_train, y_val = y[train_idx], y[val_idx]
-            
-            # Train
+            if len(np.unique(y_train)) < 2:
+                continue
+
+            fold_scaler = StandardScaler()
+            X_train_s = fold_scaler.fit_transform(X_train)
+            X_val_s = fold_scaler.transform(X_val)
+
+            fold_model = self._create_model()
+            if fold_model is None:
+                return {"error": "No ML estimator available"}
             if self.model_type in ("xgboost", "lightgbm"):
-                self.model.fit(
-                    X_train, y_train,
-                    eval_set=[(X_val, y_val)],
-                    verbose=False
-                )
+                fold_model.fit(X_train_s, y_train, eval_set=[(X_val_s, y_val)], verbose=False)
             else:
-                self.model.fit(X_train, y_train)
-            
-            # Evaluate
-            y_pred = self.model.predict(X_val)
-            y_proba = self.model.predict_proba(X_val)[:, 1]
-            
+                fold_model.fit(X_train_s, y_train)
+
+            y_pred = fold_model.predict(X_val_s)
+            y_proba = fold_model.predict_proba(X_val_s)[:, 1]
+            oos_probs.extend(y_proba.tolist())
+            oos_targets.extend(y_val.tolist())
+
             cv_scores["accuracy"].append(accuracy_score(y_val, y_pred))
             cv_scores["precision"].append(precision_score(y_val, y_pred, zero_division=0))
             cv_scores["recall"].append(recall_score(y_val, y_pred, zero_division=0))
-            cv_scores["auc"].append(roc_auc_score(y_val, y_proba))
-        
-        # Final fit on all data
+            if len(np.unique(y_val)) >= 2:
+                cv_scores["auc"].append(roc_auc_score(y_val, y_proba))
+
+        # Fit OOS Platt calibrator on out-of-fold logits (no in-sample leakage)
+        self.calibrator = None
+        calibrated_threshold = float(self.config.get("ml_threshold", 0.74) or 0.74)
+        if LogisticRegression is not None and len(oos_probs) >= 25 and len(set(oos_targets)) >= 2:
+            eps = 1e-6
+            probs_arr = np.clip(np.asarray(oos_probs, dtype=np.float64), eps, 1.0 - eps)
+            logits = np.log(probs_arr / (1.0 - probs_arr)).reshape(-1, 1)
+            y_oos = np.asarray(oos_targets, dtype=np.int32)
+            cal = LogisticRegression(C=1.0, solver="lbfgs")
+            cal.fit(logits, y_oos)
+            self.calibrator = {"coef": float(cal.coef_[0][0]), "intercept": float(cal.intercept_[0])}
+            cal_probs = cal.predict_proba(logits)[:, 1]
+            best_thr = calibrated_threshold
+            best_score = -1.0
+            for thr in (0.68, 0.70, 0.72, 0.74, 0.76, 0.78):
+                mask = cal_probs >= thr
+                if int(np.sum(mask)) >= max(8, int(len(y_oos) * 0.10)):
+                    prec = float(np.mean(y_oos[mask]))
+                    if prec > best_score:
+                        best_score = prec
+                        best_thr = thr
+            calibrated_threshold = best_thr
+
+        # Final fit: scaler fitted once on full training matrix at the end
+        self.scaler = StandardScaler()
+        X_scaled = self.scaler.fit_transform(X)
+        self.model = self._create_model()
         self.model.fit(X_scaled, y)
-        
-        # Feature importance
+
         if hasattr(self.model, "feature_importances_"):
             self.feature_importance = dict(zip(FEATURE_COLUMNS, self.model.feature_importances_))
-        
-        # Update metadata
+
         self.metadata.update({
-            "train_samples": len(X),
-            "val_accuracy": float(np.mean(cv_scores["accuracy"])),
-            "val_precision": float(np.mean(cv_scores["precision"])),
-            "val_recall": float(np.mean(cv_scores["recall"])),
-            "val_auc": float(np.mean(cv_scores["auc"])),
-            "feature_count": X.shape[1],
+            "train_samples": int(len(X)),
+            "val_accuracy": float(np.mean(cv_scores["accuracy"])) if cv_scores["accuracy"] else 0.0,
+            "val_precision": float(np.mean(cv_scores["precision"])) if cv_scores["precision"] else 0.0,
+            "val_recall": float(np.mean(cv_scores["recall"])) if cv_scores["recall"] else 0.0,
+            "val_auc": float(np.mean(cv_scores["auc"])) if cv_scores["auc"] else 0.5,
+            "calibrated_threshold": calibrated_threshold,
+            "calibrator": self.calibrator,
+            "embargo_samples": embargo,
+            "feature_count": int(X.shape[1]),
             "cv_folds": n_splits,
             "model_type": self.model_type
         })
-        
+
         self.is_trained = True
         self._save_model()
-        
-        log("ML", f"Training complete: AUC={self.metadata['val_auc']:.3f}, "
-            f"Precision={self.metadata['val_precision']:.3f}, "
-            f"Recall={self.metadata['val_recall']:.3f}")
-        
+
+        log("ML", f"Purged WF training complete: AUC={self.metadata['val_auc']:.3f}, "
+            f"Precision={self.metadata['val_precision']:.3f}, thr={calibrated_threshold:.2f}")
+
         return {
             "cv_accuracy": cv_scores["accuracy"],
             "cv_precision": cv_scores["precision"],
@@ -430,22 +491,29 @@ class MLClassifier:
             "mean_accuracy": self.metadata["val_accuracy"],
             "mean_precision": self.metadata["val_precision"],
             "mean_recall": self.metadata["val_recall"],
-            "mean_auc": self.metadata["val_auc"]
+            "mean_auc": self.metadata["val_auc"],
+            "calibrated_threshold": calibrated_threshold,
         }
-    
+
     def predict_proba(self, signal: Dict) -> float:
-        """Predict P(WIN) for a signal."""
+        """Predict calibrated P(WIN) for a signal."""
         if not self.is_trained or self.model is None or self.scaler is None:
             return 0.5
-        
+
         feat_vec = self.extract_features(signal)
         if feat_vec is None:
             return 0.5
-        
+
         try:
             feat_scaled = self.scaler.transform(feat_vec)
-            proba = self.model.predict_proba(feat_scaled)[0, 1]
-            return float(proba)
+            raw_prob = float(self.model.predict_proba(feat_scaled)[0, 1])
+            cal = self.calibrator or self.metadata.get("calibrator")
+            if isinstance(cal, dict) and "coef" in cal and "intercept" in cal:
+                p = max(1e-6, min(1.0 - 1e-6, raw_prob))
+                logit = float(np.log(p / (1.0 - p)))
+                z = cal["coef"] * logit + cal["intercept"]
+                return float(1.0 / (1.0 + np.exp(-max(-30.0, min(30.0, z)))))
+            return raw_prob
         except Exception as e:
             log("ML", f"Prediction error: {e}")
             return 0.5
@@ -523,26 +591,33 @@ def get_ml_classifier(config: Dict = None) -> MLClassifier:
     return MLClassifier(model_type=model_type, config=config)
 
 
-# Integration function for scanner
-def enhance_signal_with_ml(signal: Dict, classifier: MLClassifier, 
-                           threshold: float = 0.55) -> Dict:
-    """Add ML prediction to signal."""
-    if not classifier.is_trained:
+def enhance_signal_with_ml(signal: Dict, classifier: MLClassifier,
+                           threshold: Optional[float] = None, min_samples: Optional[int] = None) -> Dict:
+    """Add calibrated ML prediction to signal, falling back cleanly when sample size is immature."""
+    cfg = classifier.config or {}
+    req_samples = int(min_samples if min_samples is not None else cfg.get("ml_min_samples", 100) or 100)
+    eff_thr = float(
+        threshold if threshold is not None
+        else (classifier.metadata.get("calibrated_threshold") or cfg.get("ml_threshold", 0.74) or 0.74)
+    )
+    train_samples = int(classifier.metadata.get("train_samples", 0) or 0)
+    if not classifier.is_trained or train_samples < req_samples:
         signal["ml_win_prob"] = 0.5
-        signal["ml_prediction"] = "UNKNOWN"
+        signal["ml_prediction"] = "FALLBACK"
+        signal["ml_threshold"] = eff_thr
+        signal["ml_boost"] = 0.0
         return signal
-    
+
     prob = classifier.predict_proba(signal)
-    pred = classifier.predict(signal, threshold)
-    
+    pred = 1 if prob >= eff_thr else 0
+
     signal["ml_win_prob"] = round(prob, 3)
     signal["ml_prediction"] = "WIN" if pred == 1 else "LOSS"
-    signal["ml_threshold"] = threshold
-    
-    # Boost/reject based on ML
-    if prob >= threshold:
-        signal["ml_boost"] = min(10, (prob - threshold) * 50)
+    signal["ml_threshold"] = eff_thr
+
+    if prob >= eff_thr:
+        signal["ml_boost"] = min(10.0, (prob - eff_thr) * 50.0)
     else:
-        signal["ml_boost"] = -min(15, (threshold - prob) * 50)
-    
+        signal["ml_boost"] = -min(15.0, (eff_thr - prob) * 50.0)
+
     return signal

@@ -104,3 +104,113 @@ def hit_target(state: TPState, plan: TPPlan, target: str, entry_price: float) ->
 
 def load_plan(cfg: Dict[str, Any]) -> TPPlan:
     return TPPlan.from_config(cfg)
+
+
+def apply_partial_exit(
+    pos: Dict[str, Any],
+    target: str,
+    price: float,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Apply partial TP allocation, breakeven SL move (+fee buffer), and leg tracking on a position dict."""
+    if target not in {"tp1", "tp2", "tp3"}:
+        raise ValueError("unknown TP target")
+    cfg = cfg or {}
+    entry = float(pos.get("entry") or 0.0)
+    plan = TPPlan(
+        tp1_allocation_pct=float(cfg.get("tp1_allocation_pct", 40.0)),
+        tp2_allocation_pct=float(cfg.get("tp2_allocation_pct", 40.0)),
+        tp3_allocation_pct=float(cfg.get("tp3_allocation_pct", 20.0)),
+        move_sl_to_breakeven=bool(cfg.get("move_sl_to_breakeven", True)),
+        breakeven_buffer_pct=float(cfg.get("breakeven_buffer_pct", 0.0)),
+    )
+    plan.validate()
+
+    remaining = float(pos.get("remaining_fraction", 1.0) if pos.get("remaining_fraction") is not None else 1.0)
+    alloc_frac = _allocation(plan, target) / 100.0
+    exit_frac = min(remaining, alloc_frac)
+    if target == "tp3":
+        exit_frac = remaining
+
+    legs = list(pos.get("realized_legs") or [])
+    if exit_frac > 0.0 and entry > 0.0:
+        legs.append({
+            "target": target,
+            "price": float(price),
+            "fraction": round(exit_frac, 6),
+            "pnl_pct": round((float(price) / entry - 1.0) * 100.0, 4),
+        })
+    pos["realized_legs"] = legs
+    pos["remaining_fraction"] = round(max(0.0, remaining - exit_frac), 6)
+
+    be_activated = False
+    if target == "tp1" and plan.move_sl_to_breakeven and not pos.get("sl_breakeven") and entry > 0.0:
+        be_sl = entry * (1.0 + plan.breakeven_buffer_pct / 100.0)
+        cur_sl = float(pos.get("sl") or 0.0)
+        pos["sl"] = max(cur_sl, be_sl)
+        pos["sl_breakeven"] = True
+        be_activated = True
+
+    return {
+        "target": target,
+        "exit_fraction": exit_frac,
+        "remaining_fraction": pos["remaining_fraction"],
+        "breakeven_activated": be_activated,
+        "new_sl": pos.get("sl"),
+    }
+
+
+def ratchet_trailing_stop(pos: Dict[str, Any], price: float, cfg: Optional[Dict[str, Any]] = None) -> bool:
+    """Monotonically trail stop-loss after TP2 (or TP1) using ATR distance above breakeven floor."""
+    cfg = cfg or {}
+    if not bool(cfg.get("trailing_stop_enabled", True)):
+        return False
+    require_tp2 = bool(cfg.get("trailing_after_tp2", True))
+    if require_tp2 and not pos.get("tp2_hit"):
+        return False
+    if not require_tp2 and not pos.get("tp1_hit"):
+        return False
+    entry = float(pos.get("entry") or 0.0)
+    if entry <= 0.0 or price <= 0.0:
+        return False
+    peak = max(float(pos.get("peak_price") or entry), float(price))
+    pos["peak_price"] = peak
+    atr_val = float(pos.get("atr") or 0.0)
+    trail_mult = float(cfg.get("trailing_atr_mult", 1.8) or 1.8)
+    trail_dist = (atr_val * trail_mult) if atr_val > 0.0 else (peak * 0.012)
+    be_buf = float(cfg.get("breakeven_buffer_pct", 0.0) or 0.0)
+    be_floor = entry * (1.0 + be_buf / 100.0)
+    candidate = max(be_floor, peak - trail_dist)
+    cur_sl = float(pos.get("sl") or 0.0)
+    if candidate > cur_sl:
+        pos["sl"] = candidate
+        pos["trailing_active"] = True
+        return True
+    return False
+
+
+def compute_blended_pnl_pct(
+    pos: Dict[str, Any],
+    close_price: float,
+    round_trip_cost_pct: float = 0.0,
+) -> float:
+    """Compute blended gross or net PnL% across partial TP legs plus remaining close leg."""
+    entry = float(pos.get("entry") or 0.0)
+    if entry <= 0.0:
+        return 0.0
+    legs = pos.get("realized_legs") or []
+    if not legs:
+        gross = (float(close_price) / entry - 1.0) * 100.0
+        return round(gross - float(round_trip_cost_pct or 0.0), 4)
+
+    total_frac = 0.0
+    blended = 0.0
+    for leg in legs:
+        frac = float(leg.get("fraction") or 0.0)
+        leg_px = float(leg.get("price") or entry)
+        blended += frac * ((leg_px / entry - 1.0) * 100.0)
+        total_frac += frac
+    rem_frac = max(0.0, 1.0 - total_frac)
+    if rem_frac > 1e-9:
+        blended += rem_frac * ((float(close_price) / entry - 1.0) * 100.0)
+    return round(blended - float(round_trip_cost_pct or 0.0), 4)

@@ -46,17 +46,20 @@ def evaluate_entry(closes, highs, lows, opens, interval, atr=None, require_retes
             if i + 1 < n:
                 o, h, l, c = opens[i + 1], highs[i + 1], lows[i + 1], closes[i + 1]
                 body = _body_strength(o, h, l, c)
-                if c > o and c >= broken_level and body >= 0.35:
+                upper_wick_ratio = max(0.0, h - max(o, c)) / max(h - l, 1e-12)
+                if c > o and c >= broken_level and body >= 0.35 and upper_wick_ratio <= 0.45:
                     confirm = {"index": i + 1, "open": o, "high": h, "low": l, "close": c, "body_strength": body}
             break
     if require_retest and (retest is None or confirm is None):
         return None
     if confirm is None:
         ref_idx = retest["index"] if retest is not None else bos["index"]
-        confirm = {"index": ref_idx, "open": opens[ref_idx], "high": highs[ref_idx],
-                   "low": lows[ref_idx], "close": closes[ref_idx],
-                   "body_strength": _body_strength(opens[ref_idx], highs[ref_idx],
-                                                    lows[ref_idx], closes[ref_idx])}
+        o, h, l, c = opens[ref_idx], highs[ref_idx], lows[ref_idx], closes[ref_idx]
+        if max(0.0, h - max(o, c)) / max(h - l, 1e-12) > 0.48:
+            return None
+        confirm = {"index": ref_idx, "open": o, "high": h,
+                   "low": l, "close": c,
+                   "body_strength": _body_strength(o, h, l, c)}
     entry_price = confirm["close"]
     if entry_price <= broken_level:
         return None

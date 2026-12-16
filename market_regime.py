@@ -62,6 +62,27 @@ def classify_regime(btc_closes, breadth_pct, atr_pct=None):
     }
 
 
+def is_buy_regime_blocked(regime):
+    """Return (blocked, reason) when macro regime forbids SPOT BUY entries."""
+    if not isinstance(regime, dict):
+        return False, "no_regime_data"
+    state = str(regime.get("state", "UNKNOWN")).upper()
+    btc_trend = str(regime.get("btc_trend", "UNKNOWN")).upper()
+    volatility = str(regime.get("volatility", "UNKNOWN")).upper()
+    momentum = float(regime.get("momentum_20", 0.0) or 0.0)
+    breadth = float(regime.get("breadth_pct", 50.0) or 50.0)
+
+    if state in ("BEARISH", "BEAR_EXPANSION"):
+        return True, f"regime_{state.lower()}"
+    if momentum <= -2.5:
+        return True, "btc_dump_cascade"
+    if volatility == "HIGH" and btc_trend != "BULLISH":
+        return True, "high_vol_non_bullish"
+    if btc_trend == "BEARISH" and breadth < 48.0:
+        return True, "btc_bearish_weak_breadth"
+    return False, "ok"
+
+
 def _btc_4h():
     data = http_json("https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=4h&limit=100", timeout=15)
     closed = data[:-1] if len(data) > 1 else []

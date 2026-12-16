@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 import position_state
 import positions
+import partial_tp
 import signal_history
 import signal_lifecycle
 import store
@@ -48,6 +49,10 @@ def _status_message(pos, price, terminal_event=None):
         progress = "Stopped Out"
         sl_suffix = "💥 *(Stopped Out)*"
         target_closed = True
+    elif terminal_event == "tp1_be":
+        progress = "Closed in Profit (TP1 + Breakeven/Trail)"
+        sl_suffix = "🛡️ *(Secured Profit Stop)*"
+        target_closed = False
     elif terminal_event == "expired":
         progress = "Expired"
         sl_suffix = "⏰ *(Expired)*"
@@ -78,19 +83,19 @@ def _status_message(pos, price, terminal_event=None):
     )
 
 
-def _apply_tp(pos, event, price):
+def _apply_tp(pos, event, price, cfg=None):
     key = f"{event}_hit"
     pos[key] = True
     pct = ((price / float(pos.get("entry") or 0)) - 1) * 100 if pos.get("entry") else 0.0
+    be_before = bool(pos.get("sl_breakeven"))
+    partial_tp.apply_partial_exit(pos, event, price, cfg=cfg)
     store.position_event(event, pos["coin"], pos["entry"], price=price)
     trade_journal.record(
         "target", pos["position_id"], coin=pos["coin"], status=pos["status"],
         target=event, price=price, pct=round(pct, 4),
         tp1_hit=pos.get("tp1_hit"), tp2_hit=pos.get("tp2_hit"), tp3_hit=pos.get("tp3_hit"),
     )
-    if event == "tp1" and not pos.get("sl_breakeven"):
-        pos["sl"] = float(pos.get("entry") or 0)
-        pos["sl_breakeven"] = True
+    if event == "tp1" and not be_before and pos.get("sl_breakeven"):
         trade_journal.record(
             "breakeven", pos["position_id"], coin=pos["coin"], status=pos["status"],
             sl=pos["sl"], reason="TP1 hit",
@@ -102,7 +107,7 @@ def _close(pos, status, price, now, outcome):
     pos["status"] = status
     pos["close_ts"] = now.isoformat(timespec="seconds")
     pos["close_price"] = price
-    pos["realized_pnl_pct"] = round(((price / entry) - 1) * 100 if entry else 0, 4)
+    pos["realized_pnl_pct"] = partial_tp.compute_blended_pnl_pct(pos, price)
     try:
         pos["realized_pnl_usdt"] = round(float(pos.get("notional_usdt") or 0) * pos["realized_pnl_pct"] / 100.0, 8)
     except (TypeError, ValueError):
@@ -201,27 +206,50 @@ def run_cycle(token, chat_id, cfg):
             entry_t = now
         age_days = (now - entry_t).total_seconds() / 86400
 
+        partial_tp.ratchet_trailing_stop(pos, price, cfg)
+
+        def _outcome_details():
+            return {
+                "staged_targets": pos.get("staged_targets") or {"t1": pos.get("tp1"), "t2": pos.get("tp2"), "t3": pos.get("tp3")},
+                "staged_target_hits": {
+                    "t1": bool(pos.get("tp1_hit")),
+                    "t2": bool(pos.get("tp2_hit")),
+                    "t3": bool(pos.get("tp3_hit")),
+                },
+                "realized_pnl_pct": pos.get("realized_pnl_pct"),
+            }
+
         if age_days >= expiry_days:
             pos["expiry_days"] = round(age_days, 1)
-            _close(pos, "expired", price, now, "EXPIRED")
+            blended_net = partial_tp.compute_blended_pnl_pct(pos, price, round_trip_cost_pct=0.30)
+            outcome = "WIN" if (pos.get("tp1_hit") and blended_net > 0.0) else "EXPIRED"
+            _close(pos, "expired", price, now, outcome)
             if _emit_event(token, chat_id, pos, "expired", _status_message(pos, price, "expired"), notifications):
                 emitted += 1
-            signal_history.record_outcome(pos, "EXPIRED", price)
+            signal_history.record_outcome(pos, outcome, price, details=_outcome_details())
             continue
 
         if price <= float(pos.get("sl") or 0):
-            _close(pos, "closed_sl", price, now, "LOSS")
-            if _emit_event(token, chat_id, pos, "sl", _status_message(pos, price, "sl"), notifications):
-                emitted += 1
-            trade_journal.record("stop", pos["position_id"], coin=coin, price=price, outcome="LOSS")
-            signal_history.record_outcome(pos, "LOSS", price)
+            blended_net = partial_tp.compute_blended_pnl_pct(pos, price, round_trip_cost_pct=0.30)
+            if pos.get("tp1_hit") and blended_net > 0.0:
+                status = "closed_trail" if pos.get("trailing_active") else "closed_tp1_be"
+                _close(pos, status, price, now, "WIN")
+                if _emit_event(token, chat_id, pos, "tp1_be", _status_message(pos, price, "tp1_be"), notifications):
+                    emitted += 1
+                signal_history.record_outcome(pos, "WIN", price, details=_outcome_details())
+            else:
+                _close(pos, "closed_sl", price, now, "LOSS")
+                if _emit_event(token, chat_id, pos, "sl", _status_message(pos, price, "sl"), notifications):
+                    emitted += 1
+                trade_journal.record("stop", pos["position_id"], coin=coin, price=price, outcome="LOSS")
+                signal_history.record_outcome(pos, "LOSS", price, details=_outcome_details())
             continue
 
         for event, level in (("tp1", pos.get("tp1")), ("tp2", pos.get("tp2")), ("tp3", pos.get("tp3"))):
             if level is None:
                 continue
             if price >= float(level) and not pos.get(f"{event}_hit"):
-                _apply_tp(pos, event, price)
+                _apply_tp(pos, event, price, cfg=cfg)
                 try:
                     signal_lifecycle.record_target(pos, int(event[-1]), price=price)
                 except Exception as exc:
@@ -230,7 +258,7 @@ def run_cycle(token, chat_id, cfg):
                     _close(pos, "closed_tp3", price, now, "WIN")
                     if _emit_event(token, chat_id, pos, "tp3", _status_message(pos, price), notifications):
                         emitted += 1
-                    signal_history.record_outcome(pos, "WIN", price)
+                    signal_history.record_outcome(pos, "WIN", price, details=_outcome_details())
                     break
                 if _emit_event(token, chat_id, pos, event, _status_message(pos, price), notifications):
                     emitted += 1

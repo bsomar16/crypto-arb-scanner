@@ -11,6 +11,7 @@ import signal_history
 import trade_journal
 import risk_engine
 import exposure as exposure_mod
+import partial_tp
 
 POS_FILE = "state/positions.json"
 STATUS_FILE = "state/position_status.json"
@@ -139,6 +140,14 @@ def open_picks(picks, cfg, source="daily"):
             "risk_pct": r.get("risk_pct"), "rr": r.get("rr"),
             "setup_type": r.get("setup_type"), "interval": r.get("interval"),
             "source": source, "mode": "paper", "exchange": r.get("exchange"),
+            "component_flags": dict(r.get("component_flags") or {}),
+            "staged_targets": {"t1": tp1, "t2": tp2, "t3": tp3},
+            "atr": float(r.get("atr") or 0.0),
+            "remaining_fraction": 1.0,
+            "realized_legs": [],
+            "peak_price": entry,
+            "sl_breakeven": False,
+            "trailing_active": False,
             "portfolio_risk_action": correlation.get("risk_action", "ALLOW"),
             "portfolio_correlated": bool(correlation.get("correlated", False)),
             "portfolio_max_correlation": float(correlation.get("max_correlation", 0.0) or 0.0),
@@ -246,10 +255,11 @@ def _fmt_msg(event, coin, pos, price):
     return None
 
 
-def _record_target(pos, event, price):
+def _record_target(pos, event, price, cfg=None):
     key = f"{event}_hit"
     pos[key] = True
     pct = ((price / pos["entry"]) - 1) * 100 if pos.get("entry") else 0
+    partial_tp.apply_partial_exit(pos, event, price, cfg=cfg)
     store.position_event(event, pos["coin"], pos["entry"], price=price)
     trade_journal.record("target", pos["position_id"], coin=pos["coin"], status=pos["status"],
                          target=event, price=price, pct=round(pct, 4), tp1_hit=pos.get("tp1_hit"),
@@ -260,7 +270,7 @@ def _close(pos, status, price, now, outcome):
     pos["status"] = status
     pos["close_ts"] = now.isoformat(timespec="seconds")
     pos["close_price"] = price
-    pos["realized_pnl_pct"] = round(((price / pos["entry"]) - 1) * 100 if pos.get("entry") else 0, 4)
+    pos["realized_pnl_pct"] = partial_tp.compute_blended_pnl_pct(pos, price)
     try:
         pos["realized_pnl_usdt"] = round(float(pos.get("notional_usdt") or 0) * pos["realized_pnl_pct"] / 100.0, 8)
     except (TypeError, ValueError):
@@ -337,25 +347,46 @@ def check_positions(token, chat_id, cfg):
         age_days = round((now - entry_t).total_seconds() / 86400, 1)
 
         # State updates only. position_status.py is the sole Telegram emitter.
+        partial_tp.ratchet_trailing_stop(pos, price, cfg)
+
+        def _outcome_details():
+            return {
+                "staged_targets": pos.get("staged_targets") or {"t1": pos.get("tp1"), "t2": pos.get("tp2"), "t3": pos.get("tp3")},
+                "staged_target_hits": {
+                    "t1": bool(pos.get("tp1_hit")),
+                    "t2": bool(pos.get("tp2_hit")),
+                    "t3": bool(pos.get("tp3_hit")),
+                },
+                "realized_pnl_pct": pos.get("realized_pnl_pct"),
+            }
+
         if age_days >= expiry_days:
             pos["expiry_days"] = age_days
-            _close(pos, "expired", price, now, "EXPIRED")
-            signal_history.record_outcome(pos, "EXPIRED", price)
+            blended_net = partial_tp.compute_blended_pnl_pct(pos, price, round_trip_cost_pct=0.30)
+            outcome = "WIN" if (pos.get("tp1_hit") and blended_net > 0.0) else "EXPIRED"
+            _close(pos, "expired", price, now, outcome)
+            signal_history.record_outcome(pos, outcome, price, details=_outcome_details())
             continue
 
         if price <= float(pos.get("sl") or 0):
-            _close(pos, "closed_sl", price, now, "LOSS")
-            signal_history.record_outcome(pos, "LOSS", price)
+            blended_net = partial_tp.compute_blended_pnl_pct(pos, price, round_trip_cost_pct=0.30)
+            if pos.get("tp1_hit") and blended_net > 0.0:
+                status = "closed_trail" if pos.get("trailing_active") else "closed_tp1_be"
+                _close(pos, status, price, now, "WIN")
+                signal_history.record_outcome(pos, "WIN", price, details=_outcome_details())
+            else:
+                _close(pos, "closed_sl", price, now, "LOSS")
+                signal_history.record_outcome(pos, "LOSS", price, details=_outcome_details())
             continue
 
         for event, level in (("tp1", pos.get("tp1")), ("tp2", pos.get("tp2")), ("tp3", pos.get("tp3"))):
             if level is None:
                 continue
             if price >= float(level) and not pos.get(f"{event}_hit"):
-                _record_target(pos, event, price)
+                _record_target(pos, event, price, cfg=cfg)
                 if event == "tp3":
                     _close(pos, "closed_tp3", price, now, "WIN")
-                    signal_history.record_outcome(pos, "WIN", price)
+                    signal_history.record_outcome(pos, "WIN", price, details=_outcome_details())
                     break
 
         if pos.get("status") == "open":

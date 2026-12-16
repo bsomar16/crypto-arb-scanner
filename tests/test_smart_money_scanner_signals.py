@@ -210,10 +210,14 @@ class TestSmartMoneyScannerSignals(unittest.TestCase):
     def setUp(self):
         self.tmp_dir = tempfile.mkdtemp()
         self.state_path = os.path.join(self.tmp_dir, "scanner_state.json")
+        self.tracked_path = os.path.join(self.tmp_dir, "tracked_signals.json")
+        self.outcomes_path = os.path.join(self.tmp_dir, "outcomes.jsonl")
         self.engine = SmartMoneySignalEngine(
             telegram_token=None,
             telegram_chat_id=None,
             state_path=self.state_path,
+            tracked_path=self.tracked_path,
+            outcomes_path=self.outcomes_path,
             fetch_orderbook_enabled=False,
         )
 

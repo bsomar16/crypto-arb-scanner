@@ -62,7 +62,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python smart_money_scanner.py --scan
+        run: python smart_money_scanner.py --scan --no-telegram
       - name: Commit bot state
         run: |
           git config user.name "github-actions[bot]"

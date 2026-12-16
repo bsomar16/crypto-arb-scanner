@@ -57,3 +57,44 @@ def mark_flagged(traps, coins, now=None):
 def save_traps(path, traps):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(traps, f, indent=1, sort_keys=True)
+
+
+def detect_price_trap(opens, highs, lows, closes, vols, atr, ema20=None):
+    """Causal chart trap veto on closed candles: upper-wick sweeps, blow-offs, fakeouts.
+
+    Returns (is_trap: bool, reason: str).
+    """
+    n = len(closes) if closes else 0
+    if n < 22 or len(opens) != n or len(highs) != n or len(lows) != n or len(vols) != n:
+        return False, "insufficient_bars"
+    o = float(opens[-1])
+    h = float(highs[-1])
+    l = float(lows[-1])
+    c = float(closes[-1])
+    atr_val = float(atr or 0.0)
+    bar_range = max(h - l, 1e-12)
+    upper_wick = max(0.0, h - max(o, c))
+    upper_wick_ratio = upper_wick / bar_range
+    close_pos = (c - l) / bar_range
+    body_ratio = abs(c - o) / bar_range
+
+    # 1. Upper-wick liquidity sweep / rejection bar
+    if upper_wick_ratio >= 0.48 and (close_pos <= 0.48 or c < o):
+        return True, "upper_wick_rejection"
+
+    # 2. Overextended blow-off candle relative to EMA20 or ATR
+    if atr_val > 0:
+        if ema20 is not None and (c - float(ema20)) / atr_val > 2.3:
+            return True, "overextended_above_ema20"
+        if bar_range / atr_val > 3.0 and upper_wick_ratio >= 0.35:
+            return True, "blowoff_range_wick"
+
+    # 3. Low-volume breakout fakeout above prior 12-bar high
+    prior_high = max(float(x) for x in highs[-13:-1])
+    base_vol = sum(float(x) for x in vols[-22:-2]) / 20.0
+    recent_vol = float(vols[-1])
+    vol_ratio = (recent_vol / base_vol) if base_vol > 0 else 1.0
+    if c > prior_high and (vol_ratio < 1.15 or body_ratio < 0.30):
+        return True, "low_volume_fake_breakout"
+
+    return False, "ok"

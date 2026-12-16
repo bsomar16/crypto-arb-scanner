@@ -387,9 +387,18 @@ class SmartMoneySignalEngine:
         classic_fired_path: str = CLASSIC_FIRED_SIGNALS_PATH,
         fetch_orderbook_enabled: bool = True,
         max_alerts_per_run: int = 3,
+        telegram_enabled: Optional[bool] = None,
     ):
         self.telegram_token = telegram_token or os.environ.get("TELEGRAM_BOT_TOKEN")
         self.telegram_chat_id = telegram_chat_id or os.environ.get("TELEGRAM_CHAT_ID")
+        if telegram_enabled is None:
+            try:
+                with open("config.json", "r", encoding="utf-8") as cf:
+                    cfg_data = json.load(cf)
+                telegram_enabled = bool(cfg_data.get("smart_money_telegram_enabled", True))
+            except Exception:
+                telegram_enabled = True
+        self.telegram_enabled = bool(telegram_enabled)
         self.state_path = state_path
         self.classic_fired_path = classic_fired_path
         self.fetch_orderbook_enabled = fetch_orderbook_enabled
@@ -801,7 +810,7 @@ class SmartMoneySignalEngine:
 
         if not dry_run:
             self.tracker.save_tracked()
-            if self.telegram_token and self.telegram_chat_id:
+            if self.telegram_enabled and self.telegram_token and self.telegram_chat_id:
                 try:
                     msg = format_outcome_telegram_update(events, stats)
                     telegram_msg(self.telegram_token, self.telegram_chat_id, msg)
@@ -845,7 +854,7 @@ class SmartMoneySignalEngine:
 
         self.tracker.save_tracked()
 
-        if self.telegram_token and self.telegram_chat_id:
+        if self.telegram_enabled and self.telegram_token and self.telegram_chat_id:
             try:
                 stats = self.tracker.compute_stats()
                 digest_text = format_telegram_digest(signals, macro_regime=macro_regime, stats=stats)
@@ -857,7 +866,7 @@ class SmartMoneySignalEngine:
                 print(f"[TELEGRAM] Failed to send digest: {e}")
                 return False
         else:
-            print("[INFO] Telegram credentials not set in env. Signals logged to terminal & journal.")
+            print("[INFO] Smart Money Telegram disabled or credentials unset. Signals logged to terminal & journal only.")
             return True
 
     def scan_universe(
@@ -1017,10 +1026,11 @@ def main():
     parser.add_argument("--symbol", type=str, help="Deep scan a single symbol (e.g. SOLUSDT)")
     parser.add_argument("--force", action="store_true", help="Force full scan even if closed 1h candle timestamp is unchanged")
     parser.add_argument("--dry-run", action="store_true", help="Evaluate and print signals without Telegram or state mutation")
+    parser.add_argument("--no-telegram", action="store_true", help="Run shadow tracking/analytics without sending Telegram alerts")
     parser.add_argument("--test-telegram", action="store_true", help="Send test digest alert to verify Telegram credentials")
     args = parser.parse_args()
 
-    engine = SmartMoneySignalEngine()
+    engine = SmartMoneySignalEngine(telegram_enabled=(False if args.no_telegram else None))
 
     if args.stats:
         stats = engine.tracker.compute_stats()

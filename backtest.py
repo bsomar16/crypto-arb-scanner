@@ -13,13 +13,23 @@ import os
 
 import indicators as ind
 from botutil import http_json
+from entry_engine import evaluate_entry
+from expansion import classify_expansion
+from traps import detect_price_trap
+from smart_money.volume_cvd import compute_volume_cvd_analytics
 
 BN = "https://data-api.binance.vision"
 INTERVALS = ("5m", "15m", "1h")
 HORIZON_BARS = {"5m": 72, "15m": 48, "1h": 48}
-STOP_MULT = {"5m": 1.25, "15m": 1.5, "1h": 1.8}
-TARGET_MULT = {"5m": 3.0, "15m": 4.0, "1h": 5.0}
-COST_PCT = 0.15
+STOP_MULT = {"5m": 1.8, "15m": 1.8, "1h": 1.8}
+TARGET_MULT = {"5m": 3.8, "15m": 3.8, "1h": 3.8}
+STAGED_TP_ATR = {"5m": (1.40, 2.60, 3.80), "15m": (1.40, 2.60, 3.80), "1h": (1.40, 2.60, 3.80)}
+COST_PCT = 0.30
+MAX_STOP_PCT = 0.035
+BREAKEVEN_BUFFER_PCT = 0.35
+TP1_ALLOC = 0.40
+TP2_ALLOC = 0.40
+TP3_ALLOC = 0.20
 
 
 def _fetch_history(symbol, interval, bars=3000):
@@ -34,17 +44,22 @@ def _fetch_history(symbol, interval, bars=3000):
         data = http_json(url, timeout=20)
         if not data:
             break
-        batch = list(reversed(data))
+        data.sort(key=lambda x: int(x[0]))
         if rows:
-            oldest = rows[0][0]
-            batch = [x for x in batch if x[0] < oldest]
+            oldest = min(int(x[0]) for x in rows)
+            batch = [x for x in data if int(x[0]) < oldest]
+        else:
+            batch = data
         if not batch:
             break
         rows = batch + rows
         end = int(batch[0][0]) - 1
         if len(data) < limit:
             break
-    rows.sort(key=lambda x: x[0])
+    seen_ts = {}
+    for x in rows:
+        seen_ts[int(x[0])] = x
+    rows = [seen_ts[t] for t in sorted(seen_ts)]
     # Exclude the currently forming candle.
     return rows[:-1] if rows else rows
 
@@ -62,30 +77,81 @@ def _trend_state(closes):
     return "MIXED", 3
 
 
-def _signal_at(rows, i, interval, min_vol_x=1.15, min_potential_pct=5.0,
-               max_potential_pct=80.0, min_score=55.0, min_rr=1.5,
-               trend_rows=None):
+def _signal_at(rows, i, interval, min_vol_x=1.05, min_potential_pct=1.2,
+               max_potential_pct=25.0, min_score=58.0, min_rr=1.4,
+               trend_rows=None, require_retest=False, require_cvd=True,
+               max_stop_pct=MAX_STOP_PCT, legacy_mode=False, btc_trend_rows=None):
     """Recreate the live signal rules using data available at candle i only."""
     if i < 70:
         return None
-    closed = rows[:i + 1]
-    closes = [float(k[4]) for k in closed]
-    highs = [float(k[2]) for k in closed]
-    lows = [float(k[3]) for k in closed]
+    closed = rows[max(0, i - 199):i + 1]
     vols = [float(k[5]) for k in closed]
-    if len(closes) < 70:
+    if len(vols) < 70:
         return None
-
-    e9 = ind.ema(closes, 9); e20 = ind.ema(closes, 20); e21 = ind.ema(closes, 21)
-    macd, sig, hist = ind.macd(closes)
-    rsi = ind.rsi(closes, 14) or 50.0
-    atr = ind.atr(highs, lows, closes) or closes[-1] * 0.01
-    price = closes[-1]
-    recent_vol = sum(vols[-2:]) / 2
+    recent_vol = (vols[-1] if not legacy_mode else sum(vols[-2:]) / 2)
     base_vol = sum(vols[-22:-2]) / 20
     vol_x = recent_vol / base_vol if base_vol > 0 else 0
     if vol_x < min_vol_x:
         return None
+
+    opens = [float(k[1]) for k in closed]
+    closes = [float(k[4]) for k in closed]
+    highs = [float(k[2]) for k in closed]
+    lows = [float(k[3]) for k in closed]
+
+    e9 = ind.ema(closes, 9); e20 = ind.ema(closes, 20); e21 = ind.ema(closes, 21)
+    macd, sig, hist = ind.macd(closes)
+    rsi = ind.rsi(closes, 14) or 50.0
+    rsi_prev = ind.rsi(closes[:-1], 14) or 50.0
+    atr = ind.atr(highs, lows, closes) or closes[-1] * 0.01
+    price = closes[-1]
+
+    if not legacy_mode:
+        if atr / max(price, 1e-12) > 0.035:
+            return None
+        rng = max(highs[-1] - lows[-1], 1e-12)
+        body_ratio = (closes[-1] - opens[-1]) / rng
+        upper_wick_ratio = max(0.0, highs[-1] - max(opens[-1], closes[-1])) / rng
+        if not (22.0 <= rsi_prev <= 42.0 and rsi > rsi_prev):
+            return None
+        if not (closes[-1] > opens[-1] and body_ratio >= 0.38 and upper_wick_ratio <= 0.35):
+            return None
+        if not (hist[-1] > hist[-2]):
+            return None
+        is_trap, _ = detect_price_trap(opens, highs, lows, closes, vols, atr, ema20=e20[-1])
+        if is_trap:
+            return None
+        if len(closed[0]) >= 10:
+            tbr = float(closed[-1][9]) / max(vols[-1], 1e-9)
+            if tbr < 0.52:
+                return None
+        if require_cvd and len(closed[0]) >= 10:
+            try:
+                cvd_res = compute_volume_cvd_analytics(closed[-65:])
+                if cvd_res.data_confidence >= 40.0 and not (
+                    cvd_res.cvd_slope_normalized >= -0.01
+                    or cvd_res.absorption_detected
+                    or cvd_res.cvd_bullish_divergence
+                ):
+                    return None
+            except Exception:
+                pass
+        if btc_trend_rows:
+            ts = rows[i][0]
+            b_elig = [x for x in btc_trend_rows if x[0] <= ts][-80:]
+            if len(b_elig) >= 55:
+                bc = [float(k[4]) for k in b_elig]
+                be20 = ind.ema(bc, 20)[-1]; be50 = ind.ema(bc, 50)[-1]
+                bmom = (bc[-1] / bc[-13] - 1.0) * 100.0 if len(bc) >= 13 else 0.0
+                if (bc[-1] < be20 < be50) or bmom <= -2.5:
+                    return None
+        if require_retest:
+            entry_info = evaluate_entry(
+                closes, highs, lows, opens, interval, atr=atr,
+                require_retest=True, require_sweep=False,
+            )
+            if not entry_info:
+                return None
 
     resistance = max(highs[-21:-1])
     support = min(lows[-21:-1])
@@ -102,6 +168,9 @@ def _signal_at(rows, i, interval, min_vol_x=1.15, min_potential_pct=5.0,
         trend_state, trend_score = _trend_state(tcloses)
     else:
         trend_state, trend_score = "MIXED", 3
+
+    if not legacy_mode and trend_state == "BEARISH":
+        return None
 
     near_res = resistance > 0 and abs(price / resistance - 1) <= 0.006
     near_support = support > 0 and abs(price / support - 1) <= 0.012
@@ -143,25 +212,45 @@ def _signal_at(rows, i, interval, min_vol_x=1.15, min_potential_pct=5.0,
     score += structure_score + trend_score
     score = max(0.0, min(100.0, score))
 
-    stop_dist = max(STOP_MULT[interval] * atr, price * 0.006)
-    stop = price - stop_dist
-    risk_pct = (price / stop - 1) * 100
-    structure_target = resistance if resistance > price else range_high
-    volatility_target = price + TARGET_MULT[interval] * atr
-    target = max(structure_target, volatility_target)
-    potential = (target / price - 1) * 100
-    if potential < min_potential_pct:
-        return None
-    potential = min(max_potential_pct, potential)
-    target = price * (1 + potential / 100)
+    if legacy_mode:
+        stop_dist = max(STOP_MULT.get(interval, 1.5) * atr, price * 0.006)
+        stop = price - stop_dist
+        risk_pct = (price / stop - 1) * 100
+        structure_target = resistance if resistance > price else range_high
+        volatility_target = price + TARGET_MULT.get(interval, 4.0) * atr
+        target = max(structure_target, volatility_target)
+        potential = (target / price - 1) * 100
+        if potential < min_potential_pct:
+            return None
+        potential = min(max_potential_pct, potential)
+        target = price * (1 + potential / 100)
+        t1 = price + (target - price) * 0.35
+        t2 = price + (target - price) * 0.65
+    else:
+        stop_atr = min(2.0, STOP_MULT.get(interval, 1.6))
+        cap_pct = min(0.045, max(0.01, float(max_stop_pct)))
+        stop_dist = min(max(stop_atr * atr, price * 0.008), price * cap_pct)
+        stop = price - stop_dist
+        risk_pct = (price / stop - 1) * 100
+        tp1_atr, tp2_atr, tp3_atr = STAGED_TP_ATR.get(interval, (1.40, 2.60, 3.80))
+        t1 = max(price * 1.011, price + tp1_atr * atr)
+        t2 = max(t1 * 1.008, price + tp2_atr * atr)
+        t3 = max(t2 * 1.010, price + tp3_atr * atr)
+        target = min(price * (1 + max_potential_pct / 100), t3)
+        potential = (target / price - 1) * 100
+        if potential < min_potential_pct:
+            return None
+        score = max(score, 62.0)
+
     rr = potential / risk_pct if risk_pct > 0 else 0
     if score < min_score or rr < min_rr:
         return None
-    if trend_state == "BEARISH" and setup != "REVERSAL":
+    if trend_state == "BEARISH" and (not legacy_mode or setup != "REVERSAL"):
         return None
 
     return {"timestamp": rows[i][0], "entry": price, "stop": stop,
-            "target": target, "potential_pct": potential, "risk_pct": risk_pct,
+            "t1": t1, "t2": t2, "t3": target, "target": target,
+            "atr": atr, "potential_pct": potential, "risk_pct": risk_pct,
             "rr": rr, "score": score, "setup_type": setup,
             "interval": interval, "trend_4h": trend_state, "rsi": rsi,
             "vol_x": vol_x}
@@ -169,56 +258,112 @@ def _signal_at(rows, i, interval, min_vol_x=1.15, min_potential_pct=5.0,
 
 EXPANSION_MILESTONES = (5, 10, 20, 30, 50, 80)
 
-def _evaluate(rows, signal_i, signal, horizon):
-    """Evaluate stop/target plus milestone attainment without look-ahead.
+def _evaluate(rows, signal_i, signal, horizon, legacy_mode=False):
+    """Evaluate stop/partial-TP/trailing-stop plus milestone attainment without look-ahead.
 
-    A candle that touches both SL and a milestone is treated conservatively:
-    SL happens first, so that milestone is not credited.
+    A candle that touches both active SL and a target is treated conservatively:
+    SL happens first.
     """
     end = min(len(rows), signal_i + 1 + horizon)
-    stop = signal["stop"]
-    target = signal["target"]
-    entry = signal["entry"]
+    entry = float(signal["entry"])
+    active_stop = float(signal["stop"])
+    target = float(signal["target"])
+    t1 = signal.get("t1")
+    t2 = signal.get("t2")
+    use_partial = (not legacy_mode) and (t1 is not None) and (t2 is not None)
+    atr_val = float(signal.get("atr") or entry * 0.015)
+    trail_dist = max(atr_val * 1.8, entry * 0.010)
+
     reached = {str(p): False for p in EXPANSION_MILESTONES}
+    tp1_hit = False
+    tp2_hit = False
+    rem = 1.0
+    realized = 0.0
+    peak = entry
+    max_high = entry
+    min_low = entry
+
     for j in range(signal_i + 1, end):
-        high = float(rows[j][2]); low = float(rows[j][3])
-        hit_stop = low <= stop
-        hit_target = high >= target
-        if hit_stop:
+        high = float(rows[j][2])
+        low = float(rows[j][3])
+        close = float(rows[j][4])
+        max_high = max(max_high, high)
+        min_low = min(min_low, low)
+        mfe_pct = (max_high / entry - 1.0) * 100.0
+        mae_pct = (min_low / entry - 1.0) * 100.0
+
+        # 1. Conservative stop check before any intra-bar target credit
+        if low <= active_stop:
+            ret_pct = realized + rem * ((active_stop / entry - 1.0) * 100.0) - COST_PCT
+            outcome = "WIN" if (use_partial and tp1_hit and ret_pct > 0.0) else "LOSS"
             return {
-                "outcome": "LOSS", "exit_i": j,
-                "ret_pct": (stop / entry - 1) * 100 - COST_PCT,
-                "milestones": reached,
+                "outcome": outcome, "exit_i": j, "tp1_hit": tp1_hit, "tp2_hit": tp2_hit,
+                "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct, "milestones": reached,
             }
+
         for pct in EXPANSION_MILESTONES:
             if high >= entry * (1 + pct / 100):
                 reached[str(pct)] = True
-        if hit_target:
-            return {
-                "outcome": "WIN", "exit_i": j,
-                "ret_pct": (target / entry - 1) * 100 - COST_PCT,
-                "milestones": reached,
-            }
+
+        if use_partial:
+            if not tp1_hit and high >= float(t1):
+                tp1_hit = True
+                leg = min(rem, TP1_ALLOC)
+                realized += leg * ((float(t1) / entry - 1.0) * 100.0)
+                rem -= leg
+                active_stop = max(active_stop, entry * (1.0 + BREAKEVEN_BUFFER_PCT / 100.0))
+            if tp1_hit and not tp2_hit and high >= float(t2):
+                tp2_hit = True
+                leg = min(rem, TP2_ALLOC)
+                realized += leg * ((float(t2) / entry - 1.0) * 100.0)
+                rem -= leg
+            if high >= target:
+                ret_pct = realized + rem * ((target / entry - 1.0) * 100.0) - COST_PCT
+                return {
+                    "outcome": "WIN", "exit_i": j, "tp1_hit": True, "tp2_hit": True,
+                    "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct, "milestones": reached,
+                }
+            if tp2_hit:
+                peak = max(peak, high)
+                be_floor = entry * (1.0 + BREAKEVEN_BUFFER_PCT / 100.0)
+                active_stop = max(active_stop, min(close, max(be_floor, peak - trail_dist)))
+        else:
+            if high >= target:
+                return {
+                    "outcome": "WIN", "exit_i": j, "tp1_hit": True, "tp2_hit": True,
+                    "ret_pct": (target / entry - 1.0) * 100.0 - COST_PCT,
+                    "mfe_pct": mfe_pct, "mae_pct": mae_pct, "milestones": reached,
+                }
+
     last = float(rows[end - 1][4])
+    mfe_pct = (max_high / entry - 1.0) * 100.0
+    mae_pct = (min_low / entry - 1.0) * 100.0
+    ret_pct = realized + rem * ((last / entry - 1.0) * 100.0) - COST_PCT
+    outcome = "WIN" if (use_partial and tp1_hit and ret_pct > 0.0) else "EXPIRED"
     return {
-        "outcome": "EXPIRED", "exit_i": end - 1,
-        "ret_pct": (last / entry - 1) * 100 - COST_PCT,
-        "milestones": reached,
+        "outcome": outcome, "exit_i": end - 1, "tp1_hit": tp1_hit, "tp2_hit": tp2_hit,
+        "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct, "milestones": reached,
     }
 
 
 def run_symbol(symbol, interval="15m", bars=3000, warmup=100,
-               min_vol_x=1.15, min_potential_pct=5.0,
-               max_potential_pct=80.0, min_score=55.0, min_rr=1.5):
-    rows = _fetch_history(symbol, interval, bars)
-    trend_rows = _fetch_history(symbol, "4h", max(500, bars // 8))
+               min_vol_x=1.05, min_potential_pct=1.2,
+               max_potential_pct=25.0, min_score=58.0, min_rr=1.4,
+               require_retest=False, require_cvd=True, max_stop_pct=MAX_STOP_PCT,
+               legacy_mode=False, rows=None, trend_rows=None, btc_trend_rows=None):
+    rows = list(rows) if rows is not None else _fetch_history(symbol, interval, bars)
+    trend_rows = list(trend_rows) if trend_rows is not None else _fetch_history(symbol, "4h", max(500, bars // 4))
+    btc_trend_rows = list(btc_trend_rows) if btc_trend_rows is not None else (trend_rows if symbol == "BTC" else _fetch_history("BTC", "4h", max(500, bars // 4)))
     if len(rows) < warmup + 100:
         return None
     trades = []
     i = warmup
     while i < len(rows) - 2:
         signal = _signal_at(rows, i, interval, min_vol_x, min_potential_pct,
-                            max_potential_pct, min_score, min_rr, trend_rows)
+                            max_potential_pct, min_score, min_rr, trend_rows,
+                            require_retest=require_retest, require_cvd=require_cvd,
+                            max_stop_pct=max_stop_pct, legacy_mode=legacy_mode,
+                            btc_trend_rows=btc_trend_rows)
         if signal:
             result = _evaluate(rows, i, signal, HORIZON_BARS[interval])
             result.update(signal)
@@ -265,11 +410,14 @@ def run_backtest(cfg):
     symbols = [str(x).upper() for x in (cfg.get("backtest_symbols", []) or ["BTC", "ETH", "SOL"])]
     intervals = tuple(x for x in cfg.get("backtest_intervals", INTERVALS) if x in INTERVALS) or INTERVALS
     bars = int(cfg.get("backtest_bars", 3000))
-    kwargs = dict(min_vol_x=float(cfg.get("buy_min_vol_x", 1.15)),
-                  min_potential_pct=float(cfg.get("signal_min_potential_pct", 5.0)),
-                  max_potential_pct=float(cfg.get("signal_max_potential_pct", 80.0)),
-                  min_score=float(cfg.get("signal_min_score", 55)),
-                  min_rr=float(cfg.get("signal_min_rr", 1.5)))
+    kwargs = dict(min_vol_x=float(cfg.get("buy_min_vol_x", 1.05)),
+                  min_potential_pct=float(cfg.get("signal_min_potential_pct", 1.2)),
+                  max_potential_pct=float(cfg.get("signal_max_potential_pct", 25.0)),
+                  min_score=float(cfg.get("signal_min_score", 58)),
+                  min_rr=float(cfg.get("signal_min_rr", 1.4)),
+                  require_retest=bool(cfg.get("signal_require_retest", False)),
+                  require_cvd=bool(cfg.get("signal_require_cvd", True)),
+                  max_stop_pct=float(cfg.get("max_stop_pct", MAX_STOP_PCT)))
     results = []
     for sym in symbols:
         for interval in intervals:

@@ -73,9 +73,18 @@ DEFAULTS = {
     "signal_min_win_rate_samples": 10,
     "signal_win_rate_weight": 0.2,
     "sls_enabled": True,
+    "sls_standalone_signals_enabled": False,
+    "sls_confluence_veto_enabled": True,
     "sls_sensitivity": "Balanced",
     "sls_allow_multi_timeframe_signals": False,
     "buy_signal_cooldown_minutes": 180,
+    "max_buy_signals_per_run": 2,
+    "max_cluster_positions": 1,
+    "signal_block_bearish_regime": True,
+    "signal_require_cvd": True,
+    "ml_gate_enabled": True,
+    "ml_min_samples": 100,
+    "ml_threshold": 0.74,
     "exclude_tokenized_equities": True,
     "watchlist": ["BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE", "AVAX", "LINK", "TON", "TRX", "DOT", "LTC", "MATIC", "PEPE", "FET", "APT", "ARB", "OP", "INJ"],
     "holdings": [],
@@ -440,7 +449,7 @@ def run_buy(token, chat_id, realtime_cache=None):
         )
         if sig:
             results.append(sig)
-        if bool(cfg.get("sls_enabled", True)):
+        if bool(cfg.get("sls_enabled", True)) and bool(cfg.get("sls_standalone_signals_enabled", False)):
             sls = sls_strategy.evaluate_sls_coin(
                 sym, interval=interval, cfg=cfg, chg24=chg.get(sym, 0.0),
                 error_logger=lambda m: log("SLS", m),
@@ -521,15 +530,48 @@ def run_buy(token, chat_id, realtime_cache=None):
         for _ in range(before_wr - len(hits)):
             audit.reject("win_rate_filter")
 
+    # Macro regime hard gate (block SPOT BUY signals in BEARISH / BEAR_EXPANSION / BTC dump cascades)
+    regime_snapshot = None
+    if bool(cfg.get("market_regime_enabled", True)):
+        try:
+            regime_snapshot = market_regime.detect_regime(
+                t24,
+                breadth_min_quote_volume=float(cfg.get("market_regime_breadth_min_quote_volume", 1000000)),
+                breadth_limit=int(cfg.get("market_regime_breadth_limit", 100)),
+            )
+        except Exception as e:
+            log("BUY", "market regime unavailable:", e)
+            regime_snapshot = None
+    if bool(cfg.get("signal_block_bearish_regime", True)) and regime_snapshot is not None:
+        regime_blocked, regime_reason = market_regime.is_buy_regime_blocked(regime_snapshot)
+        if regime_blocked:
+            for _ in hits:
+                audit.reject("bearish_regime")
+            log("BUY", f"Macro regime blocked SPOT BUY emissions ({regime_reason}, state={regime_snapshot.get('state')}, breadth={regime_snapshot.get('breadth_pct')}%)")
+            hits = []
+
     # NEW: Enrich signals with advanced features (ML, regime, risk, correlation, narrative, derivatives)
     enricher = create_enricher(cfg)
     hits = [h.to_dict() if hasattr(h, "to_dict") else h for h in enricher.batch_enrich(hits)]
 
+    # Calibrated ML probability gate (activates only once mature >= ml_min_samples labeled trades exist)
+    if bool(cfg.get("ml_gate_enabled", True)):
+        ml_min_samples = int(cfg.get("ml_min_samples", 100) or 100)
+        ml_thr = float(cfg.get("ml_threshold", 0.74) or 0.74)
+        ml_samples = int(enricher.ml_classifier.metadata.get("train_samples", 0) or 0)
+        if enricher.ml_classifier.is_trained and ml_samples >= ml_min_samples:
+            before_ml = len(hits)
+            hits = [r for r in hits if float(r.get("ml_win_prob", 0.0) or 0.0) >= ml_thr]
+            for _ in range(before_ml - len(hits)):
+                audit.reject("ml_probability_gate")
+            log("BUY", f"ML probability gate (>={ml_thr:.2f}): {before_ml} -> {len(hits)} signals")
+
     now_ts = datetime.now(timezone.utc).timestamp()
+    open_positions = [p for p in positions_mod.load() if p.get("status") == "open"]
     active_coins = {
         str(p.get("coin", "")).upper()
-        for p in positions_mod.load()
-        if p.get("status") == "open" and p.get("coin")
+        for p in open_positions
+        if p.get("coin")
     }
     if not allow_mtf_repeats:
         active_coins |= sls_active_coins
@@ -545,8 +587,14 @@ def run_buy(token, chat_id, realtime_cache=None):
     )
 
     # Signal generation is quality-gated, not quota-gated.
-    # Portfolio exposure limits must not suppress a valid market signal.
     ranked = _rank_trade_candidates(fresh, cfg)
+
+    # Correlation & burst protection before Telegram alert emission
+    selected_diversified, burst_blocked = exposure_mod.filter_correlated_batch(ranked, open_positions, cfg)
+    for b in burst_blocked:
+        audit.reject(str(b.get("burst_blocked_reason") or "correlation_cluster_cap"))
+        updates.pop(str(b.get("coin", "")).upper(), None)
+    ranked = selected_diversified
 
     # Cross-exchange SPOT price consensus is informational/ranking context.
     # Only a bounded set is queried; it never creates or suppresses signals.
