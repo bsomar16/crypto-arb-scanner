@@ -166,7 +166,8 @@ class HighPrecisionGatesTests(unittest.TestCase):
                     res = clf.train(X, y, embargo_samples=5)
                     self.assertIn("mean_auc", res)
                     self.assertEqual(clf.metadata["embargo_samples"], 5)
-                    self.assertGreater(clf.metadata["mean_auc"], 0.65)
+                    self.assertGreater(res["mean_auc"], 0.65)
+                    self.assertGreater(clf.metadata["val_auc"], 0.65)
 
                 # Fallback when train_samples < min_samples
                 sig = {"entry": 100.0, "candle_open_time": 1_765_000_000_000}
