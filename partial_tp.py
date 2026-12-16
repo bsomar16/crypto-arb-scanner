@@ -118,8 +118,8 @@ def apply_partial_exit(
     cfg = cfg or {}
     entry = float(pos.get("entry") or 0.0)
     plan = TPPlan(
-        tp1_allocation_pct=float(cfg.get("tp1_allocation_pct", 40.0)),
-        tp2_allocation_pct=float(cfg.get("tp2_allocation_pct", 40.0)),
+        tp1_allocation_pct=float(cfg.get("tp1_allocation_pct", 50.0)),
+        tp2_allocation_pct=float(cfg.get("tp2_allocation_pct", 30.0)),
         tp3_allocation_pct=float(cfg.get("tp3_allocation_pct", 20.0)),
         move_sl_to_breakeven=bool(cfg.get("move_sl_to_breakeven", True)),
         breakeven_buffer_pct=float(cfg.get("breakeven_buffer_pct", 0.0)),

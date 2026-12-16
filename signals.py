@@ -50,10 +50,10 @@ def _interval_params(interval, cfg=None):
             "min_body_ratio": float(cfg.get("swing_4h_min_body_ratio", 0.52) or 0.52),
             "max_upper_wick": float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
             "min_ema20_atr": float(cfg.get("absorption_min_ema20_atr", -2.5)),
-            "tp1_atr": 1.40,
-            "tp2_atr": 2.60,
+            "tp1_atr": 1.00,
+            "tp2_atr": 2.20,
             "tp3_atr": 4.00,
-            "tp1_min_pct": 0.015,
+            "tp1_min_pct": 0.013,
             "require_cvd": bool(cfg.get("swing_require_cvd", False)),
         }
     if interval == "1d":
@@ -66,10 +66,10 @@ def _interval_params(interval, cfg=None):
             "min_body_ratio": float(cfg.get("swing_1d_min_body_ratio", 0.50) or 0.50),
             "max_upper_wick": float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
             "min_ema20_atr": float(cfg.get("absorption_min_ema20_atr", -2.5)),
-            "tp1_atr": 1.50,
-            "tp2_atr": 3.00,
+            "tp1_atr": 1.05,
+            "tp2_atr": 2.60,
             "tp3_atr": 4.80,
-            "tp1_min_pct": 0.025,
+            "tp1_min_pct": 0.020,
             "require_cvd": bool(cfg.get("swing_require_cvd", False)),
         }
     return {
@@ -81,10 +81,10 @@ def _interval_params(interval, cfg=None):
         "min_body_ratio": float(cfg.get("absorption_min_body_ratio", 0.55) or 0.55),
         "max_upper_wick": float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
         "min_ema20_atr": float(cfg.get("absorption_min_ema20_atr", -2.5)),
-        "tp1_atr": 1.40,
-        "tp2_atr": 2.60,
+        "tp1_atr": 1.00,
+        "tp2_atr": 2.20,
         "tp3_atr": 3.80,
-        "tp1_min_pct": 0.011,
+        "tp1_min_pct": 0.0085,
         "require_cvd": bool(cfg.get("signal_require_cvd", True)),
     }
 

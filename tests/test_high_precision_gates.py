@@ -100,8 +100,8 @@ class HighPrecisionGatesTests(unittest.TestCase):
 
     def test_backtest_evaluate_partial_tp_parity(self):
         # Bar 0: entry=100, stop=97, t1=102, t2=104, target=107
-        # Bar 1: hits TP1 (high=102.5, low=99.5, close=102.0) -> 55% locked at +2%, BE SL -> 100.35
-        # Bar 2: drops to BE SL (low=100.2, high=102.0, close=100.3) -> exits remaining 45% at 100.35 -> WIN
+        # Bar 1: hits TP1 (high=102.5, low=99.5, close=102.0) -> 50% locked at +2%, BE SL -> 100.35
+        # Bar 2: drops to BE SL (low=100.2, high=102.0, close=100.3) -> exits remaining 50% at 100.35 -> WIN
         rows = [
             [0, 100, 100.5, 99.5, 100, 1000],
             [1, 100, 102.5, 99.5, 102, 1000],
@@ -111,7 +111,7 @@ class HighPrecisionGatesTests(unittest.TestCase):
         res = backtest._evaluate(rows, 0, sig, 5, legacy_mode=False)
         self.assertEqual(res["outcome"], "WIN")
         self.assertTrue(res["tp1_hit"])
-        self.assertAlmostEqual(res["ret_pct"], 0.71, places=4)
+        self.assertAlmostEqual(res["ret_pct"], 0.875, places=4)
 
     def test_correlation_burst_protection(self):
         ranked = [
@@ -314,6 +314,9 @@ class HighPrecisionGatesTests(unittest.TestCase):
         self.assertFalse(p1d["require_cvd"])
         self.assertEqual(signals._higher_trend_interval("4h"), "1d")
         self.assertEqual(signals._higher_trend_interval("1d"), "1d")
+        self.assertEqual(p15["tp1_atr"], 1.00)
+        self.assertEqual(p4h["tp1_atr"], 1.00)
+        self.assertEqual(p1d["tp1_atr"], 1.05)
 
     def test_swing_signal_message_trend_timeframes(self):
         base = {
@@ -347,6 +350,18 @@ class HighPrecisionGatesTests(unittest.TestCase):
         self.assertEqual(len(saved), 1)
         self.assertEqual(len(saved[0]), 1)
         self.assertEqual(saved[0][0]["status"], "open")
+
+    def test_tp1_floor_plus_breakeven_net_positive_after_costs(self):
+        # 50% closed at min +0.85% TP1 floor + 50% closed at +0.35% BE buffer, minus 0.30% cost
+        rows = [
+            [0, 100.0, 100.2, 99.8, 100.0, 10.0],
+            [1, 100.0, 100.90, 99.6, 100.5, 10.0],
+            [2, 100.5, 100.6, 100.2, 100.35, 10.0],
+        ]
+        signal = {"entry": 100.0, "stop": 96.5, "t1": 100.85, "t2": 102.2, "target": 103.8, "atr": 0.7}
+        res = backtest._evaluate(rows, 0, signal, 5, legacy_mode=False)
+        self.assertEqual(res["outcome"], "WIN")
+        self.assertGreater(res["ret_pct"], 0.25)
 
 
 if __name__ == "__main__":

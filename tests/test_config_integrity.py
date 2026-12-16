@@ -39,6 +39,13 @@ class ConfigIntegrityTests(unittest.TestCase):
         self.assertIn("4h", cfg.get("buy_intervals", []))
         self.assertIn("1d", cfg.get("buy_intervals", []))
         self.assertEqual(cfg.get("sl_trigger_mode"), "instant")
+        self.assertEqual(cfg.get("tp1_allocation_pct"), 50)
+        self.assertEqual(
+            float(cfg.get("tp1_allocation_pct", 0))
+            + float(cfg.get("tp2_allocation_pct", 0))
+            + float(cfg.get("tp3_allocation_pct", 0)),
+            100.0,
+        )
 
     def test_single_telegram_buy_emitter_invariant(self):
         with open(CONFIG_PATH, "r", encoding="utf-8") as fh:

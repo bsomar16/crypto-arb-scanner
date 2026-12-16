@@ -24,17 +24,17 @@ HORIZON_BARS = {"5m": 72, "15m": 48, "1h": 48, "4h": 48, "1d": 35}
 STOP_MULT = {"5m": 1.8, "15m": 1.8, "1h": 1.8, "4h": 2.0, "1d": 2.0}
 TARGET_MULT = {"5m": 3.8, "15m": 3.8, "1h": 3.8, "4h": 4.0, "1d": 4.8}
 STAGED_TP_ATR = {
-    "5m": (1.40, 2.60, 3.80),
-    "15m": (1.40, 2.60, 3.80),
-    "1h": (1.40, 2.60, 3.80),
-    "4h": (1.40, 2.60, 4.00),
-    "1d": (1.50, 3.00, 4.80),
+    "5m": (1.00, 2.20, 3.80),
+    "15m": (1.00, 2.20, 3.80),
+    "1h": (1.00, 2.20, 3.80),
+    "4h": (1.00, 2.20, 4.00),
+    "1d": (1.05, 2.60, 4.80),
 }
 COST_PCT = 0.30
 MAX_STOP_PCT = 0.035
 BREAKEVEN_BUFFER_PCT = 0.35
-TP1_ALLOC = 0.40
-TP2_ALLOC = 0.40
+TP1_ALLOC = 0.50
+TP2_ALLOC = 0.30
 TP3_ALLOC = 0.20
 
 
@@ -49,7 +49,7 @@ def interval_risk_defaults(interval, cfg=None):
             "max_atr_pct": float(cfg.get("swing_4h_max_atr_pct", 0.030) or 0.030),
             "rsi_max": float(cfg.get("swing_4h_rsi_max", 36.0) or 36.0),
             "min_body_ratio": float(cfg.get("swing_4h_min_body_ratio", 0.52) or 0.52),
-            "tp1_min_pct": 0.015,
+            "tp1_min_pct": 0.013,
             "require_cvd": bool(cfg.get("swing_require_cvd", False)),
         }
     if interval == "1d":
@@ -60,7 +60,7 @@ def interval_risk_defaults(interval, cfg=None):
             "max_atr_pct": float(cfg.get("swing_1d_max_atr_pct", 0.075) or 0.075),
             "rsi_max": float(cfg.get("swing_1d_rsi_max", 44.0) or 44.0),
             "min_body_ratio": float(cfg.get("swing_1d_min_body_ratio", 0.50) or 0.50),
-            "tp1_min_pct": 0.025,
+            "tp1_min_pct": 0.020,
             "require_cvd": bool(cfg.get("swing_require_cvd", False)),
         }
     return {
@@ -70,7 +70,7 @@ def interval_risk_defaults(interval, cfg=None):
         "max_atr_pct": float(cfg.get("absorption_max_atr_pct", 0.022) or 0.022),
         "rsi_max": float(cfg.get("absorption_rsi_max", 42.0) or 42.0),
         "min_body_ratio": float(cfg.get("absorption_min_body_ratio", 0.55) or 0.55),
-        "tp1_min_pct": 0.011,
+        "tp1_min_pct": 0.0085,
         "require_cvd": bool(cfg.get("signal_require_cvd", True)),
     }
 
