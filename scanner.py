@@ -287,23 +287,31 @@ def _signal_message(r):
         ])
         return lines
 
-    setup = r.get("setup_type", "MOMENTUM")
-    kind = "SCALP" if r["interval"] in ("5m", "15m", "30m") else "SMALL TRADE"
-    reasons = ", ".join(r.get("reasons", [])[:5])
+    entry = float(r["entry"])
+    stop = float(r["stop"])
+    t1 = float(r["t1"])
+    t2 = float(r["t2"])
+    t3 = float(r["t3"])
+    sl_pct = ((stop / entry) - 1.0) * 100.0 if entry else -float(r.get("risk_pct", 0.0))
+    tp1_pct = ((t1 / entry) - 1.0) * 100.0 if entry else 0.0
+    tp2_pct = ((t2 / entry) - 1.0) * 100.0 if entry else 0.0
+    tp3_pct = ((t3 / entry) - 1.0) * 100.0 if entry else 0.0
+    trend_4h = str(r.get("trend_4h", "?")).upper()
+    mkt_reg = str(r.get("market_regime", "")).upper()
+    trend_str = f"4h {trend_4h}" + (f" · Market {mkt_reg}" if mkt_reg and mkt_reg != "UNKNOWN" else "")
+    star = " ⭐" if r.get("star") else ""
     lines = [
-        f"🟢 <b>CONFIRMED BUY SIGNAL</b>",
-        f"🚀 <b>{esc(r['coin'])}</b> · {kind} · {r['interval']}",
-        f"Setup: <b>{setup}</b> · 4h: {r.get('trend_4h', '?')}",
-        "Action: <b>BUY</b>",
-        f"Entry: <b>{fmt_price(r['entry'])}</b> · Stop: {fmt_price(r['stop'])}",
-        f"T1: {fmt_price(r['t1'])} · T2: {fmt_price(r['t2'])} · T3: {fmt_price(r['t3'])}",
-        f"Potential: <b>+{r['potential_pct']:.1f}%</b> · Risk: {r['risk_pct']:.2f}% · R:R {r['rr']:.2f}",
-        f"Score: <b>{r['score']:.0f}/100</b> · RSI {r['rsi']:.0f} · volume ×{r['vol_x']:.2f} · 24h {r['chg24']:+.1f}%",
+        f"🟢 <b>SPOT BUY · ${esc(r['coin'])}</b> ({r['interval']}){star}",
+        f"📈 <b>Trend:</b> {esc(trend_str)}",
+        "",
+        f"<b>Entry:</b> {fmt_price(entry)}",
+        f"<b>SL:</b> {fmt_price(stop)} ({sl_pct:+.1f}%)",
+        "",
+        "🎯 <b>Targets:</b>",
+        f"• <b>TP1:</b> {fmt_price(t1)} (+{tp1_pct:.1f}%)",
+        f"• <b>TP2:</b> {fmt_price(t2)} (+{tp2_pct:.1f}%)",
+        f"• <b>TP3:</b> {fmt_price(t3)} (+{tp3_pct:.1f}%)",
     ]
-    if r.get("mtf_confluence_intervals"):
-        confluence_str = " + ".join(r["mtf_confluence_intervals"])
-        lines.append(f"⚡ <b>MTF Confluence:</b> <b>{confluence_str}</b> (alignment boost)")
-    lines.append(f"Why: {esc(reasons)}" if reasons else "Why: structure + momentum confirmation")
     return lines
 
 def _dedupe_buy_signals(hits, fired, now_ts, active_coins=None, entry_change_pct=0.02, limit=None, audit=None, cfg=None):
@@ -633,28 +641,17 @@ def run_buy(token, chat_id, realtime_cache=None):
         return False
 
     opened = 0
-    lines = [
-        f"🎯 <b>CRYPTO BUY SIGNALS</b> · {now_s()}",
-        f"🔎 Wide discovery: {len(discovery_rows)} candidates · deep: {len(cands)} · {len(tasks)} MTF scans",
-        f"🎯 Quality-qualified signals: {len(selected)} of {len(fresh)}",
-        "",
-    ]
+    lines = []
     for i, r in enumerate(selected, 1):
         if i > 1:
-            lines.append("")
-        lines.extend([f"<b>#{i}</b>" + (" ⭐" if r.get("star") else "")])
+            lines.extend(["", "━━━━━━━━━━", ""])
         lines.extend(_signal_message(r))
 
     if fired_alerts:
-        lines.extend(["", "🔔 <b>PRICE ALERTS</b>"])
+        if lines:
+            lines.append("")
+        lines.append("🔔 <b>PRICE ALERTS</b>")
         lines.extend(fired_alerts[:6])
-    lines.extend([
-        "",
-        "━━━━━━━━━━━━━━━━━━━━",
-        "Potential = model target, not guaranteed profit.",
-        "24h volume is a liquidity filter only; BUY requires multi-factor confirmation.",
-        "Signals are quality-gated; there is no daily BUY quota.",
-    ])
     log(f"[BUY] {len(selected)} quality signals / {len(fresh)} qualified signals / {len(tasks)} deep scans")
     log("[BUY AUDIT]", f"scans={len(tasks)} hits={len(hits)} " + audit.format_line())
 

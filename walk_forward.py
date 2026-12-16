@@ -290,6 +290,10 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
     require_retest = bool(cfg.get("signal_require_retest", False)) and not legacy_mode
     require_cvd = bool(cfg.get("signal_require_cvd", True)) and not legacy_mode
     max_stop_pct = float(cfg.get("max_stop_pct", backtest.MAX_STOP_PCT))
+    max_atr_pct = float(cfg.get("absorption_max_atr_pct", 0.022) or 0.022)
+    min_body_ratio = float(cfg.get("absorption_min_body_ratio", 0.55) or 0.55)
+    max_upper_wick = float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30)
+    min_ema20_atr = float(cfg.get("absorption_min_ema20_atr", -2.5))
     horizon = int(backtest.HORIZON_BARS.get(interval, 48))
     next_allowed_i = {"idx": -1}
 
@@ -305,6 +309,8 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
             require_retest=require_retest, require_cvd=require_cvd,
             max_stop_pct=max_stop_pct, legacy_mode=legacy_mode,
             btc_trend_rows=eligible_btc,
+            max_atr_pct=max_atr_pct, min_body_ratio=min_body_ratio,
+            max_upper_wick=max_upper_wick, min_ema20_atr=min_ema20_atr,
         )
 
     def outcome_fn(i, signal, all_rows):

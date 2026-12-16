@@ -12,9 +12,12 @@ import market_regime
 import ml_classifier
 import partial_tp
 import position_status
+import scanner
+import signals
 import smart_money_scanner
 import traps
 import walk_forward
+from botutil import _format_buy_message
 
 
 class HighPrecisionGatesTests(unittest.TestCase):
@@ -232,6 +235,70 @@ class HighPrecisionGatesTests(unittest.TestCase):
         self.assertAlmostEqual(summary["intervals"]["15m"]["signals_per_week"], 5.0, places=2)
         self.assertAlmostEqual(summary["intervals"]["1h"]["signals_per_week"], 2.0, places=2)
         self.assertAlmostEqual(summary["combined_signals_per_week"], 7.0, places=2)
+
+    def test_concise_trader_signal_message_and_passthrough(self):
+        sig = {
+            "coin": "SOL",
+            "interval": "15m",
+            "entry": 100.0,
+            "stop": 97.5,
+            "t1": 102.0,
+            "t2": 104.0,
+            "t3": 106.0,
+            "trend_4h": "BULLISH",
+            "market_regime": "BULLISH",
+            "risk_pct": 2.5,
+            "potential_pct": 6.0,
+            "rr": 2.4,
+            "score": 80.0,
+            "rsi": 42.0,
+            "vol_x": 1.6,
+            "chg24": 3.5,
+            "star": True,
+            "reasons": ["oversold absorption bounce"],
+        }
+        msg = "\n".join(scanner._signal_message(sig))
+        self.assertIn("SPOT BUY · $SOL", msg)
+        self.assertIn("Trend:", msg)
+        self.assertIn("Entry:", msg)
+        self.assertIn("SL:", msg)
+        self.assertIn("TP1:", msg)
+        self.assertIn("TP2:", msg)
+        self.assertIn("TP3:", msg)
+        self.assertNotIn("Score:", msg)
+        self.assertNotIn("RSI", msg)
+        self.assertNotIn("Why:", msg)
+        self.assertEqual(_format_buy_message(msg), msg)
+
+    def test_upgraded_absorption_precision_gates(self):
+        opens = [100.0, 99.0]
+        highs = [101.0, 101.2]
+        lows = [98.5, 98.8]
+        closes = [99.0, 101.0]
+        vols = [1000.0, 1500.0]
+        hist = [-0.2, 0.1]
+        # Valid impulse bounce within ATR<=2.2%, body>=0.55, wick<=0.30, ema20>=-2.5 ATR
+        ok = signals._evaluate_absorption_bounce(
+            opens, highs, lows, closes, vols, rsi_prev=36.0, rsi_curr=42.0,
+            hist=hist, atr=1.5, taker_buy_ratio=0.58, ema20=102.0,
+        )
+        self.assertIsNotNone(ok)
+
+        # Rejects high-volatility ATR > 2.2%
+        self.assertIsNone(signals._evaluate_absorption_bounce(
+            opens, highs, lows, closes, vols, rsi_prev=36.0, rsi_curr=42.0,
+            hist=hist, atr=3.0, taker_buy_ratio=0.58, ema20=102.0,
+        ))
+        # Rejects weak body < 0.55
+        self.assertIsNone(signals._evaluate_absorption_bounce(
+            [100.0, 100.2], [101.0, 101.5], [98.5, 99.5], [99.0, 100.9], vols,
+            rsi_prev=36.0, rsi_curr=42.0, hist=hist, atr=1.5, taker_buy_ratio=0.58, ema20=102.0,
+        ))
+        # Rejects falling-knife > 2.5 ATR below EMA20
+        self.assertIsNone(signals._evaluate_absorption_bounce(
+            opens, highs, lows, closes, vols, rsi_prev=36.0, rsi_curr=42.0,
+            hist=hist, atr=1.5, taker_buy_ratio=0.58, ema20=106.0,
+        ))
 
 
 if __name__ == "__main__":

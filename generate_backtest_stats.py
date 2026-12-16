@@ -25,6 +25,10 @@ def main():
         require_retest=bool(cfg.get("signal_require_retest", False)),
         require_cvd=bool(cfg.get("signal_require_cvd", True)),
         max_stop_pct=float(cfg.get("max_stop_pct", backtest.MAX_STOP_PCT)),
+        max_atr_pct=float(cfg.get("absorption_max_atr_pct", 0.022) or 0.022),
+        min_body_ratio=float(cfg.get("absorption_min_body_ratio", 0.55) or 0.55),
+        max_upper_wick=float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
+        min_ema20_atr=float(cfg.get("absorption_min_ema20_atr", -2.5)),
     )
     stats = {}
     for symbol in symbols:

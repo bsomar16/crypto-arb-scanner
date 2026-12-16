@@ -127,7 +127,12 @@ def _rsi_pair(closes, period=14):
     return ind.rsi(closes[:-1], period), ind.rsi(closes, period)
 
 
-def _evaluate_absorption_bounce(opens, highs, lows, closes, vols, rsi_prev, rsi_curr, hist, atr, cvd_res=None, taker_buy_ratio=None, rsi_max=42.0):
+def _evaluate_absorption_bounce(
+    opens, highs, lows, closes, vols, rsi_prev, rsi_curr, hist, atr,
+    cvd_res=None, taker_buy_ratio=None, rsi_max=42.0,
+    ema20=None, max_atr_pct=0.022, min_body_ratio=0.55,
+    max_upper_wick=0.30, min_ema20_atr=-2.5,
+):
     """Causal oversold institutional-absorption bounce confirmation."""
     if rsi_prev is None or rsi_curr is None:
         return None
@@ -137,12 +142,15 @@ def _evaluate_absorption_bounce(opens, highs, lows, closes, vols, rsi_prev, rsi_
     upper_wick_ratio = max(0.0, h - max(o, c)) / rng
     if not (22.0 <= rsi_prev <= rsi_max and rsi_curr > rsi_prev):
         return None
-    if not (c > o and body_ratio >= 0.38 and upper_wick_ratio <= 0.35):
+    if not (c > o and body_ratio >= min_body_ratio and upper_wick_ratio <= max_upper_wick):
         return None
     if len(hist) < 2 or not (hist[-1] > hist[-2]):
         return None
-    if atr > 0 and c > 0 and (atr / c) > 0.035:
-        return None
+    if atr > 0 and c > 0:
+        if (atr / c) > max_atr_pct:
+            return None
+        if ema20 is not None and ((c - float(ema20)) / atr) < min_ema20_atr:
+            return None
     if taker_buy_ratio is not None and taker_buy_ratio < 0.52:
         return None
     if cvd_res is not None and cvd_res.data_confidence >= 40.0:
@@ -254,6 +262,11 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
                 opens, highs, lows, closes, vols, rsi_prev, rsi_curr, hist, a,
                 cvd_res=cvd_res, taker_buy_ratio=tbr,
                 rsi_max=float((cfg or {}).get("absorption_rsi_max", 42.0) or 42.0),
+                ema20=e20[-1],
+                max_atr_pct=float((cfg or {}).get("absorption_max_atr_pct", 0.022) or 0.022),
+                min_body_ratio=float((cfg or {}).get("absorption_min_body_ratio", 0.55) or 0.55),
+                max_upper_wick=float((cfg or {}).get("absorption_max_upper_wick", 0.30) or 0.30),
+                min_ema20_atr=float((cfg or {}).get("absorption_min_ema20_atr", -2.5)),
             )
         else:
             entry = evaluate_entry(

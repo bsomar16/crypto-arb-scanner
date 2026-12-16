@@ -80,7 +80,9 @@ def _trend_state(closes):
 def _signal_at(rows, i, interval, min_vol_x=1.05, min_potential_pct=1.2,
                max_potential_pct=25.0, min_score=58.0, min_rr=1.4,
                trend_rows=None, require_retest=False, require_cvd=True,
-               max_stop_pct=MAX_STOP_PCT, legacy_mode=False, btc_trend_rows=None):
+               max_stop_pct=MAX_STOP_PCT, legacy_mode=False, btc_trend_rows=None,
+               max_atr_pct=0.022, min_body_ratio=0.55, max_upper_wick=0.30,
+               min_ema20_atr=-2.5):
     """Recreate the live signal rules using data available at candle i only."""
     if i < 70:
         return None
@@ -107,14 +109,16 @@ def _signal_at(rows, i, interval, min_vol_x=1.05, min_potential_pct=1.2,
     price = closes[-1]
 
     if not legacy_mode:
-        if atr / max(price, 1e-12) > 0.035:
+        if atr / max(price, 1e-12) > max_atr_pct:
+            return None
+        if atr > 0 and ((price - e20[-1]) / atr) < min_ema20_atr:
             return None
         rng = max(highs[-1] - lows[-1], 1e-12)
         body_ratio = (closes[-1] - opens[-1]) / rng
         upper_wick_ratio = max(0.0, highs[-1] - max(opens[-1], closes[-1])) / rng
         if not (22.0 <= rsi_prev <= 42.0 and rsi > rsi_prev):
             return None
-        if not (closes[-1] > opens[-1] and body_ratio >= 0.38 and upper_wick_ratio <= 0.35):
+        if not (closes[-1] > opens[-1] and body_ratio >= min_body_ratio and upper_wick_ratio <= max_upper_wick):
             return None
         if not (hist[-1] > hist[-2]):
             return None
@@ -350,7 +354,9 @@ def run_symbol(symbol, interval="15m", bars=3000, warmup=100,
                min_vol_x=1.05, min_potential_pct=1.2,
                max_potential_pct=25.0, min_score=58.0, min_rr=1.4,
                require_retest=False, require_cvd=True, max_stop_pct=MAX_STOP_PCT,
-               legacy_mode=False, rows=None, trend_rows=None, btc_trend_rows=None):
+               legacy_mode=False, rows=None, trend_rows=None, btc_trend_rows=None,
+               max_atr_pct=0.022, min_body_ratio=0.55, max_upper_wick=0.30,
+               min_ema20_atr=-2.5):
     rows = list(rows) if rows is not None else _fetch_history(symbol, interval, bars)
     trend_rows = list(trend_rows) if trend_rows is not None else _fetch_history(symbol, "4h", max(500, bars // 4))
     btc_trend_rows = list(btc_trend_rows) if btc_trend_rows is not None else (trend_rows if symbol == "BTC" else _fetch_history("BTC", "4h", max(500, bars // 4)))
@@ -363,7 +369,9 @@ def run_symbol(symbol, interval="15m", bars=3000, warmup=100,
                             max_potential_pct, min_score, min_rr, trend_rows,
                             require_retest=require_retest, require_cvd=require_cvd,
                             max_stop_pct=max_stop_pct, legacy_mode=legacy_mode,
-                            btc_trend_rows=btc_trend_rows)
+                            btc_trend_rows=btc_trend_rows,
+                            max_atr_pct=max_atr_pct, min_body_ratio=min_body_ratio,
+                            max_upper_wick=max_upper_wick, min_ema20_atr=min_ema20_atr)
         if signal:
             result = _evaluate(rows, i, signal, HORIZON_BARS[interval])
             result.update(signal)
@@ -417,7 +425,11 @@ def run_backtest(cfg):
                   min_rr=float(cfg.get("signal_min_rr", 1.4)),
                   require_retest=bool(cfg.get("signal_require_retest", False)),
                   require_cvd=bool(cfg.get("signal_require_cvd", True)),
-                  max_stop_pct=float(cfg.get("max_stop_pct", MAX_STOP_PCT)))
+                  max_stop_pct=float(cfg.get("max_stop_pct", MAX_STOP_PCT)),
+                  max_atr_pct=float(cfg.get("absorption_max_atr_pct", 0.022) or 0.022),
+                  min_body_ratio=float(cfg.get("absorption_min_body_ratio", 0.55) or 0.55),
+                  max_upper_wick=float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
+                  min_ema20_atr=float(cfg.get("absorption_min_ema20_atr", -2.5)))
     results = []
     for sym in symbols:
         for interval in intervals:
