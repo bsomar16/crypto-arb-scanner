@@ -10,8 +10,10 @@ import backtest
 import exposure
 import market_regime
 import ml_classifier
+import outcome_attribution
 import partial_tp
 import position_status
+import risk_engine
 import scanner
 import signals
 import smart_money_scanner
@@ -362,6 +364,95 @@ class HighPrecisionGatesTests(unittest.TestCase):
         res = backtest._evaluate(rows, 0, signal, 5, legacy_mode=False)
         self.assertEqual(res["outcome"], "WIN")
         self.assertGreater(res["ret_pct"], 0.25)
+
+    def test_risk_parity_r_multiple_and_drawdown(self):
+        self.assertAlmostEqual(risk_engine.r_multiple(-8.5, 8.5), -1.0, places=4)
+        self.assertAlmostEqual(risk_engine.risk_parity_return_pct(-8.5, 8.5, 1.0), -1.0, places=4)
+        self.assertAlmostEqual(risk_engine.risk_parity_return_pct(3.0, 2.0, 1.0), 1.5, places=4)
+
+        def fake_signal(i, train, all_rows):
+            if i == 10:
+                return {"entry": 100.0, "stop": 91.5, "risk_pct": 8.5}
+            return None
+
+        def fake_outcome(i, signal, all_rows):
+            ret = -8.5
+            rp = risk_engine.risk_parity_return_pct(ret, signal["risk_pct"], 1.0)
+            return {
+                "outcome": "LOSS",
+                "ret_pct": ret,
+                "risk_pct": signal["risk_pct"],
+                "r_multiple": risk_engine.r_multiple(ret, signal["risk_pct"]),
+                "risk_parity_ret_pct": rp,
+            }
+
+        rows = [[k * 3600000, 100, 101, 99, 100, 100] for k in range(30)]
+        rep = walk_forward.evaluate_windows(rows, fake_signal, fake_outcome, train_bars=10, test_bars=15, step_bars=15, min_train_bars=10)
+        self.assertAlmostEqual(rep["summary"]["max_drawdown_pct"], 8.5, places=2)
+        self.assertAlmostEqual(rep["summary"]["risk_parity_max_drawdown_pct"], 1.0, places=2)
+        self.assertAlmostEqual(rep["summary"]["r_expectancy"], -1.0, places=4)
+
+    def test_orderbook_liquidity_guard(self):
+        cfg = {"orderbook_max_spread_pct": 0.20, "default_position_notional_usdt": 300.0, "orderbook_min_depth_mult": 1.0}
+        with patch.object(scanner, "http_json", return_value={"bids": [["100.0", "5.0"]], "asks": [["100.1", "5.0"]]}):
+            ok, reason, meta = scanner._check_orderbook_liquidity("SOL", cfg)
+            self.assertTrue(ok)
+            self.assertEqual(reason, "ok")
+            self.assertLess(meta["spread_pct"], 0.20)
+        with patch.object(scanner, "http_json", return_value={"bids": [["100.0", "5.0"]], "asks": [["100.5", "5.0"]]}):
+            ok, reason, _ = scanner._check_orderbook_liquidity("SOL", cfg)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "orderbook_spread")
+        with patch.object(scanner, "http_json", return_value={"bids": [["100.0", "5.0"]], "asks": [["100.1", "1.0"]]}):
+            ok, reason, _ = scanner._check_orderbook_liquidity("SOL", cfg)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "orderbook_thin_depth")
+
+    def test_1h_weak_htf_rsi_gate(self):
+        rows_1h = []
+        base_ms = 1730000000000
+        for idx in range(95):
+            px = 120.0 - idx * 0.2 if idx < 88 else 102.0 + (idx - 88) * 0.3
+            o = px - 0.1
+            c = px + 0.35 if idx == 94 else px
+            h = max(o, c) + 0.05
+            l = min(o, c) - 0.05
+            v = 2500.0 if idx >= 93 else 1000.0
+            rows_1h.append([base_ms + idx * 3600000, o, h, l, c, v, 0, v * c, 10, v * 0.65])
+        trend_rows = [[base_ms + k * 14400000, 100, 101, 95, 96 - k * 0.05, 1000] for k in range(80)]
+        # Mocked _evaluate_absorption_bounce + weak 4h RSI (< 42) must reject 1h signal
+        audit = scanner.SignalAudit()
+        with patch.object(signals, "_fetch_klines", return_value=rows_1h + [rows_1h[-1]]), \
+             patch.object(signals, "_trend_filter", return_value={"state": "MIXED", "score": 3, "tf": "4h", "rsi": 35.0}), \
+             patch.object(signals, "_evaluate_absorption_bounce", return_value={"entry_price": 104.0, "entry_quality": 80.0, "entry_trigger": "ABSORPTION_BOUNCE", "liquidity_sweep_confirmed": False, "reclaim_confirmed": True, "bos_confirmed": False, "retest_confirmed": True, "confirmation_candle": True, "bos_level": None, "sweep_level": None, "retest_level": 104.0, "retest_distance_pct": 0.0, "extension_pct": 0.0, "confirmation_body": 0.8}), \
+             patch.object(signals, "detect_price_trap", return_value=(False, "ok")):
+            out = signals.intraday_signal("SOL", interval="1h", cfg={"min_trend_rsi_1h": 42.0, "signal_require_cvd": False}, audit=audit)
+        self.assertIsNone(out)
+        self.assertEqual(audit.snapshot().get("weak_htf_rsi"), 1)
+        # Also verify backtest._signal_at respects min_trend_rsi_1h
+        self.assertIsNone(backtest._signal_at(rows_1h, len(rows_1h) - 1, "1h", trend_rows=trend_rows, min_trend_rsi_1h=42.0))
+
+    def test_weekly_scorecard_and_formatter(self):
+        from datetime import datetime, timezone
+        now_dt = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            jpath = os.path.join(tmp, "journal.jsonl")
+            hpath = os.path.join(tmp, "history.jsonl")
+            wpath = os.path.join(tmp, "wf.json")
+            with open(jpath, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"event": "close", "outcome": "WIN", "realized_pnl_pct": 1.8, "realized_pnl_usdt": 5.4, "tp1_hit": True, "tp2_hit": True, "tp3_hit": False, "ts": "2026-12-16T10:00:00+00:00"}) + "\n")
+                fh.write(json.dumps({"event": "close", "outcome": "LOSS", "realized_pnl_pct": -2.0, "realized_pnl_usdt": -6.0, "tp1_hit": False, "tp2_hit": False, "tp3_hit": False, "ts": "2026-12-16T12:00:00+00:00"}) + "\n")
+            with open(hpath, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps({"kind": "outcome", "outcome": "WIN", "outcome_source": "live"}) + "\n")
+            with open(wpath, "w", encoding="utf-8") as fh:
+                json.dump({"interval_summary": {"15m": {"wins": 32, "closed": 38}}, "combined_signals_per_week": 12.0, "results": []}, fh)
+            card = outcome_attribution.build_weekly_scorecard(days=7, journal_path=jpath, history_path=hpath, wf_path=wpath, cfg={"ml_min_samples": 100}, now=now_dt)
+            self.assertEqual(card["live"]["closed"], 2)
+            self.assertEqual(card["live"]["win_pct"], 50.0)
+            self.assertEqual(card["ml_readiness"]["live_labeled_samples"], 1)
+            msg = outcome_attribution.format_scorecard_message(card)
+            self.assertIn("WEEKLY SCORECARD", msg)
+            self.assertIn("COLLECTING (1 / 100", msg)
 
 
 if __name__ == "__main__":

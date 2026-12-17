@@ -46,6 +46,9 @@ class ConfigIntegrityTests(unittest.TestCase):
             + float(cfg.get("tp3_allocation_pct", 0)),
             100.0,
         )
+        self.assertTrue(cfg.get("orderbook_guard_enabled"))
+        self.assertLessEqual(float(cfg.get("orderbook_max_spread_pct", 1.0)), 0.25)
+        self.assertGreaterEqual(float(cfg.get("min_trend_rsi_1h", 0.0)), 40.0)
 
     def test_single_telegram_buy_emitter_invariant(self):
         with open(CONFIG_PATH, "r", encoding="utf-8") as fh:

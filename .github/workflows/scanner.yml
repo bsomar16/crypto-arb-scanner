@@ -6,6 +6,8 @@ on:
     - cron: '*/5 * * * *'
     # Run daily crypto report every day at 08:00 UTC (09:00 CET)
     - cron: '0 8 * * *'
+    # Run weekly live-vs-backtest scorecard every Sunday at 09:00 UTC
+    - cron: '0 9 * * 0'
   workflow_dispatch:
     inputs:
       mode:
@@ -22,6 +24,7 @@ on:
           - backtest
           - check
           - report
+          - scorecard
           - all
 
 permissions:
@@ -67,17 +70,21 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -n "$(git status --porcelain)" ]; then
-            git add -A
-            git commit -m "Update bot state $(date -u +%Y-%m-%dT%H:%M) [skip ci]"
-            for i in 1 2 3; do
-              if git push origin main; then
-                break
-              fi
-              git fetch --depth=5 origin main
-              git rebase -X theirs --autostash origin/main || { git rebase --abort; exit 1; }
-              sleep 3
-            done
+          if [ -n "$(git status --porcelain -- state/)" ]; then
+            git add -A -- state/
+            if ! git diff --cached --quiet; then
+              git commit -m "Update bot state $(date -u +%Y-%m-%dT%H:%M) [skip ci]"
+              for i in 1 2 3 4 5; do
+                if git push origin main; then
+                  break
+                fi
+                git fetch --depth=20 origin main
+                git rebase -X theirs --autostash origin/main || { git rebase --abort; exit 1; }
+                sleep $((2 + i * 2))
+              done
+            else
+              echo "No changes"
+            fi
           else
             echo "No changes"
           fi
@@ -148,17 +155,21 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -n "$(git status --porcelain)" ]; then
-            git add -A
-            git commit -m "Update bot state $(date -u +%Y-%m-%dT%H:%M) [skip ci]"
-            for i in 1 2 3; do
-              if git push origin main; then
-                break
-              fi
-              git fetch --depth=5 origin main
-              git rebase -X theirs --autostash origin/main || { git rebase --abort; exit 1; }
-              sleep 3
-            done
+          if [ -n "$(git status --porcelain -- state/)" ]; then
+            git add -A -- state/
+            if ! git diff --cached --quiet; then
+              git commit -m "Update bot state $(date -u +%Y-%m-%dT%H:%M) [skip ci]"
+              for i in 1 2 3 4 5; do
+                if git push origin main; then
+                  break
+                fi
+                git fetch --depth=20 origin main
+                git rebase -X theirs --autostash origin/main || { git rebase --abort; exit 1; }
+                sleep $((2 + i * 2))
+              done
+            else
+              echo "No changes"
+            fi
           else
             echo "No changes"
           fi
@@ -189,17 +200,21 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -n "$(git status --porcelain)" ]; then
-            git add -A
-            git commit -m "Update bot state $(date -u +%Y-%m-%dT%H:%M) [skip ci]"
-            for i in 1 2 3; do
-              if git push origin main; then
-                break
-              fi
-              git fetch --depth=5 origin main
-              git rebase -X theirs --autostash origin/main || { git rebase --abort; exit 1; }
-              sleep 3
-            done
+          if [ -n "$(git status --porcelain -- state/)" ]; then
+            git add -A -- state/
+            if ! git diff --cached --quiet; then
+              git commit -m "Update bot state $(date -u +%Y-%m-%dT%H:%M) [skip ci]"
+              for i in 1 2 3 4 5; do
+                if git push origin main; then
+                  break
+                fi
+                git fetch --depth=20 origin main
+                git rebase -X theirs --autostash origin/main || { git rebase --abort; exit 1; }
+                sleep $((2 + i * 2))
+              done
+            else
+              echo "No changes"
+            fi
           else
             echo "No changes"
           fi
@@ -247,17 +262,21 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [ -n "$(git status --porcelain)" ]; then
-            git add -A
-            git commit -m "Update bot state $(date -u +%Y-%m-%dT%H:%M) [skip ci]"
-            for i in 1 2 3; do
-              if git push origin main; then
-                break
-              fi
-              git fetch --depth=5 origin main
-              git rebase -X theirs --autostash origin/main || { git rebase --abort; exit 1; }
-              sleep 3
-            done
+          if [ -n "$(git status --porcelain -- state/)" ]; then
+            git add -A -- state/
+            if ! git diff --cached --quiet; then
+              git commit -m "Update bot state $(date -u +%Y-%m-%dT%H:%M) [skip ci]"
+              for i in 1 2 3 4 5; do
+                if git push origin main; then
+                  break
+                fi
+                git fetch --depth=20 origin main
+                git rebase -X theirs --autostash origin/main || { git rebase --abort; exit 1; }
+                sleep $((2 + i * 2))
+              done
+            else
+              echo "No changes"
+            fi
           else
             echo "No changes"
           fi
@@ -287,3 +306,25 @@ jobs:
           name: crypto-signal-report
           path: state/report.html
           if-no-files-found: warn
+
+  weekly-scorecard:
+    if: |
+      (github.event.schedule == '0 9 * * 0') ||
+      (github.event_name == 'workflow_dispatch' && inputs.mode == 'scorecard')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: weekly-scorecard
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Run weekly live-vs-backtest scorecard
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scanner.py --mode scorecard

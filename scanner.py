@@ -12,7 +12,7 @@ from argparse import ArgumentParser
 from datetime import datetime, timezone
 from statistics import median
 
-from botutil import esc, telegram_msg, load_json, save_json, fmt_price, env_float, env_int, log, set_json_logs
+from botutil import esc, telegram_msg, load_json, save_json, fmt_price, env_float, env_int, log, set_json_logs, http_json
 from signal_audit import SignalAudit
 from markets import (EXCHANGES, fetch_exchange, fetch_binance_24h, crypto_quote,
                      coin_status, calc_net, depth_estimate, volume_spike)
@@ -256,6 +256,34 @@ def _rank_trade_candidates(hits, cfg):
         scored.append(row)
     scored.sort(key=lambda r: (-r["trade_quality"], -r["score"], -r["rr"], -r["potential_pct"]))
     return scored
+
+def _check_orderbook_liquidity(coin, cfg):
+    """Reject thin or wide-spread SPOT order books before emitting Telegram BUY alerts."""
+    try:
+        book = http_json(f"https://data-api.binance.vision/api/v3/depth?symbol={coin}USDT&limit=5", timeout=6)
+        bids = (book or {}).get("bids") or []
+        asks = (book or {}).get("asks") or []
+        if not bids or not asks:
+            return False, "orderbook_thin_depth", {}
+        best_bid = float(bids[0][0])
+        best_ask = float(asks[0][0])
+        mid = (best_bid + best_ask) / 2.0 if (best_bid > 0 and best_ask > 0) else 0.0
+        if mid <= 0.0:
+            return False, "orderbook_thin_depth", {}
+        spread_pct = ((best_ask - best_bid) / mid) * 100.0
+        ask_depth_usdt = sum(float(p) * float(q) for p, q in asks[:5])
+        max_spread = float((cfg or {}).get("orderbook_max_spread_pct", 0.20) or 0.20)
+        min_depth = float((cfg or {}).get("default_position_notional_usdt", 300.0) or 300.0) * float((cfg or {}).get("orderbook_min_depth_mult", 1.0) or 1.0)
+        meta = {"spread_pct": round(spread_pct, 4), "ask_depth_usdt": round(ask_depth_usdt, 2)}
+        if spread_pct > max_spread:
+            return False, "orderbook_spread", meta
+        if ask_depth_usdt < min_depth:
+            return False, "orderbook_thin_depth", meta
+        return True, "ok", meta
+    except Exception as exc:
+        log("BUY", f"orderbook check unavailable for {coin}:", exc)
+        return True, "orderbook_unavailable", {}
+
 
 def _signal_message(r):
     strategy = str(r.get("strategy", "")).upper()
@@ -630,7 +658,20 @@ def run_buy(token, chat_id, realtime_cache=None):
         r["multi_exchange_reason"] = mx.get("reason", "")
         r["trade_quality"] = round(max(0.0, min(100.0, float(r.get("trade_quality", 0.0)) + r["multi_exchange_modifier"])), 1)
     ranked.sort(key=lambda r: (-r["trade_quality"], -r["score"], -r["rr"], -r["potential_pct"]))
-    selected = ranked
+    if bool(cfg.get("orderbook_guard_enabled", True)):
+        liquid = []
+        for r in ranked:
+            ok, ob_reason, ob_meta = _check_orderbook_liquidity(r.get("coin", ""), cfg)
+            if ok:
+                r.update(ob_meta)
+                liquid.append(r)
+            else:
+                audit.reject(ob_reason)
+                updates.pop(str(r.get("coin", "")).upper(), None)
+                log("BUY", f"Orderbook guard rejected {r.get('coin')}: {ob_reason} {ob_meta}")
+        selected = liquid
+    else:
+        selected = ranked
     for r in selected:
         r["star"] = r["coin"] in star
 
@@ -797,6 +838,16 @@ def run_check(token, chat_id):
     except Exception as e: log("CHECK", "followup error:", e)
     return sent > 0
 
+def run_scorecard(token="", chat_id="", days=7):
+    cfg = load_cfg()
+    card = outcome_attribution.build_weekly_scorecard(days=days, cfg=cfg)
+    msg = outcome_attribution.format_scorecard_message(card)
+    print(msg)
+    if token and chat_id:
+        telegram_msg(token, chat_id, msg)
+    return card
+
+
 def run_report(fmt):
     text = store_mod.build_report_text()
     try:
@@ -805,7 +856,7 @@ def run_report(fmt):
     except Exception as e: log("REPORT", "html write error:", e)
     print(text); return text
 
-MODES = ["arb", "daily", "buy", "realtime", "price", "backtest", "portfolio", "check", "report", "all"]
+MODES = ["arb", "daily", "buy", "realtime", "price", "backtest", "portfolio", "check", "report", "scorecard", "all"]
 
 def main():
     ap = ArgumentParser(); ap.add_argument("--mode", choices=MODES, default="buy"); ap.add_argument("--all", action="store_true")
@@ -815,6 +866,7 @@ def main():
     token = os.environ.get("TELEGRAM_BOT_TOKEN", ""); chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
     mode = "all" if args.all else args.mode
     if mode == "report": run_report(args.report_format); return
+    if mode == "scorecard": run_scorecard(token, chat_id); return
     if not token or not chat_id: print("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID"); sys.exit(1)
     os.makedirs(STATE_DIR, exist_ok=True)
     if mode == "all": run_daily(token, chat_id); run_buy(token, chat_id)

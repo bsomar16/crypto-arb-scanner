@@ -367,6 +367,32 @@ class TestSmartMoneyScannerSignals(unittest.TestCase):
         self.assertIn("TP1 HIT", msg)
         self.assertIn("TP2 FULL TARGET HIT", msg)
 
+    def test_retest_state_lifecycle_without_symbol_kwarg_error(self):
+        from smart_money.breakout import RetestState, evaluate_retest_candle
+        candles_1h = _generate_bullish_trend_candles(n=81, start_price=100.0, step=0.35)
+        closed_1h = candles_1h[:-1]
+        n_idx = len(closed_1h) - 1
+        vols = [float(k[5]) for k in closed_1h]
+        vol_base = sum(vols[n_idx - 20:n_idx]) / 20.0
+        rs_new = RetestState(
+            breakout_bar_index=0,
+            r_level=float(closed_1h[n_idx][4]) * 0.99,
+            atr_ref=1.0,
+            vol_baseline=vol_base,
+            current_bar_index=0,
+        )
+        payload = rs_new.to_dict()
+        breakout_ms = int(closed_1h[n_idx][0])
+        payload["last_processed_open_time"] = breakout_ms
+        payload["breakout_open_time"] = breakout_ms
+        self.engine.state.setdefault("retest_candidates", {})["TESTUSDT"] = payload
+        # Restore & advance on next bar without raising TypeError or DATA_INVALID
+        rs_loaded = RetestState.from_dict(self.engine.state["retest_candidates"]["TESTUSDT"])
+        next_bar = _make_kline(breakout_ms + 3_600_000, 108.0, 109.0, 107.0, 108.5, 1400.0)
+        retest_candles = [k for k in (closed_1h + [next_bar]) if int(k[0]) > breakout_ms]
+        updated = evaluate_retest_candle(rs_loaded, next_bar, bar_index=1, delta_norm_t=0.1, all_retest_candles=retest_candles)
+        self.assertNotEqual(updated.status, "DATA_INVALID")
+
 
 if __name__ == "__main__":
     unittest.main()

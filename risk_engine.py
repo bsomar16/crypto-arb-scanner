@@ -112,3 +112,26 @@ def suggested_notional(entry, stop, equity_usdt, cfg):
         return 0.0
     raw = equity * (lim["risk_per_trade_pct"] / 100.0) / distance
     return round(max(0.0, min(raw, lim["max_position_notional_usdt"])), 8)
+
+
+def r_multiple(ret_pct, risk_pct):
+    """Return realized R-multiple (return % divided by stop distance %)."""
+    try:
+        r = float(ret_pct)
+        risk = float(risk_pct)
+    except (TypeError, ValueError):
+        return 0.0
+    if risk <= 0.0:
+        return 0.0
+    return round(r / risk, 4)
+
+
+def risk_parity_return_pct(ret_pct, risk_pct, risk_per_trade_pct=1.0):
+    """Normalize a trade return to fixed-risk (1R) equity return %."""
+    try:
+        rpt = float(risk_per_trade_pct)
+    except (TypeError, ValueError):
+        rpt = 1.0
+    if rpt <= 0.0:
+        return 0.0
+    return round(r_multiple(ret_pct, risk_pct) * rpt, 4)

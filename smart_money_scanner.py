@@ -598,27 +598,32 @@ class SmartMoneySignalEngine:
         saved_retest = self.state.get("retest_candidates", {}).get(symbol)
         if saved_retest:
             try:
+                last_open_ms = int(saved_retest.get("last_processed_open_time", 0) or 0)
+                breakout_open_ms = int(saved_retest.get("breakout_open_time", last_open_ms) or last_open_ms)
                 rs = RetestState.from_dict(saved_retest)
-                if bar_open_ms > rs.last_processed_open_time:
-                    next_bar_idx = rs.breakout_bar_index + max(
-                        1, int((bar_open_ms - rs.last_processed_open_time) // 3_600_000)
-                    )
+                if bar_open_ms > last_open_ms:
+                    prev_idx = rs.last_processed_bar_index if rs.last_processed_bar_index is not None else rs.breakout_bar_index
+                    next_bar_idx = prev_idx + 1
+                    retest_candles = [k for k in closed_1h if int(k[0]) > breakout_open_ms]
                     updated_rs = evaluate_retest_candle(
                         retest_state=rs,
                         candle_t=candle_n,
                         bar_index=next_bar_idx,
                         delta_norm_t=cvd_res.delta_norm,
-                        all_retest_candles=closed_1h[-8:],
+                        all_retest_candles=retest_candles,
                     )
                     if updated_rs.status == "RETEST_CONFIRMED":
                         signal_type = "RETEST_CONFIRMED"
                         stop_loss = updated_rs.r_level - (0.5 * updated_rs.atr_ref)
                         reasons.append(f"Confirmed retest bounce off {fmt_price(updated_rs.r_level)} support")
                         self.state["retest_candidates"].pop(symbol, None)
-                    elif updated_rs.status in ("STRUCTURE_INVALIDATED", "EXPIRED"):
+                    elif updated_rs.status in ("STRUCTURE_INVALIDATED", "EXPIRED", "DATA_INVALID"):
                         self.state["retest_candidates"].pop(symbol, None)
                     else:
-                        self.state["retest_candidates"][symbol] = updated_rs.to_dict()
+                        rs_payload = updated_rs.to_dict()
+                        rs_payload["last_processed_open_time"] = bar_open_ms
+                        rs_payload["breakout_open_time"] = breakout_open_ms
+                        self.state["retest_candidates"][symbol] = rs_payload
             except Exception:
                 self.state["retest_candidates"].pop(symbol, None)
 
@@ -632,15 +637,21 @@ class SmartMoneySignalEngine:
                 signal_type = "BREAKOUT_DETECTED"
                 stop_loss = primary_cluster.r_level - (0.5 * atr_ref)
                 reasons.append(f"Resistance breakout above {fmt_price(primary_cluster.r_level)} (RVOL {cvd_res.rvol:.2f}x)")
-                self.state.setdefault("retest_candidates", {})[symbol] = RetestState(
-                    symbol=symbol,
+                vol_win = volumes_1h[max(0, n_idx - 20):n_idx]
+                vol_baseline = (sum(vol_win) / len(vol_win)) if vol_win else float(volumes_1h[n_idx])
+                if vol_baseline <= 0.0:
+                    vol_baseline = max(float(volumes_1h[n_idx]), 1e-6)
+                rs_new = RetestState(
                     breakout_bar_index=0,
                     r_level=primary_cluster.r_level,
                     atr_ref=atr_ref,
-                    breakout_high=highs_1h[n_idx],
-                    breakout_vol=volumes_1h[n_idx],
-                    last_processed_open_time=bar_open_ms,
-                ).to_dict()
+                    vol_baseline=vol_baseline,
+                    current_bar_index=0,
+                )
+                rs_payload = rs_new.to_dict()
+                rs_payload["last_processed_open_time"] = bar_open_ms
+                rs_payload["breakout_open_time"] = bar_open_ms
+                self.state.setdefault("retest_candidates", {})[symbol] = rs_payload
 
         # Priority C: Wyckoff Pre-Breakout Accumulation (with RVOL >= 0.70 & positive flow floor)
         if signal_type is None and accum_res.classification == "PRE_BREAKOUT":

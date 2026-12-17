@@ -125,7 +125,7 @@ def _signal_at(rows, i, interval, min_vol_x=1.05, min_potential_pct=1.2,
                trend_rows=None, require_retest=False, require_cvd=True,
                max_stop_pct=None, legacy_mode=False, btc_trend_rows=None,
                max_atr_pct=None, min_body_ratio=None, max_upper_wick=0.30,
-               min_ema20_atr=-2.5, rsi_max=None):
+               min_ema20_atr=-2.5, rsi_max=None, min_trend_rsi_1h=42.0):
     """Recreate the live signal rules using data available at candle i only."""
     if i < 70:
         return None
@@ -228,6 +228,10 @@ def _signal_at(rows, i, interval, min_vol_x=1.05, min_potential_pct=1.2,
 
     if not legacy_mode and trend_state == "BEARISH":
         return None
+    if not legacy_mode and interval == "1h" and trend_rows and min_trend_rsi_1h and float(min_trend_rsi_1h) > 0:
+        t_rsi = ind.rsi(tcloses, 14) or 50.0
+        if t_rsi < float(min_trend_rsi_1h):
+            return None
 
     near_res = resistance > 0 and abs(price / resistance - 1) <= 0.006
     near_support = support > 0 and abs(price / support - 1) <= 0.012
@@ -409,7 +413,7 @@ def run_symbol(symbol, interval="15m", bars=3000, warmup=100,
                require_retest=False, require_cvd=True, max_stop_pct=None,
                legacy_mode=False, rows=None, trend_rows=None, btc_trend_rows=None,
                max_atr_pct=None, min_body_ratio=None, max_upper_wick=0.30,
-               min_ema20_atr=-2.5, rsi_max=None):
+               min_ema20_atr=-2.5, rsi_max=None, min_trend_rsi_1h=42.0):
     eff_bars = min(bars, 1500) if interval == "1d" else (min(bars, 2500) if interval == "4h" else bars)
     rows = list(rows) if rows is not None else _fetch_history(symbol, interval, eff_bars)
     if trend_rows is not None:
@@ -439,7 +443,7 @@ def run_symbol(symbol, interval="15m", bars=3000, warmup=100,
                             btc_trend_rows=btc_trend_rows,
                             max_atr_pct=max_atr_pct, min_body_ratio=min_body_ratio,
                             max_upper_wick=max_upper_wick, min_ema20_atr=min_ema20_atr,
-                            rsi_max=rsi_max)
+                            rsi_max=rsi_max, min_trend_rsi_1h=min_trend_rsi_1h)
         if signal:
             result = _evaluate(rows, i, signal, HORIZON_BARS[interval])
             result.update(signal)
@@ -495,6 +499,7 @@ def run_backtest(cfg):
         require_retest=bool(cfg.get("signal_require_retest", False)),
         max_upper_wick=float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30),
         min_ema20_atr=float(cfg.get("absorption_min_ema20_atr", -2.5)),
+        min_trend_rsi_1h=float(cfg.get("min_trend_rsi_1h", 42.0) or 0.0),
     )
     results = []
     for sym in symbols:

@@ -184,12 +184,13 @@ def _trend_filter(coin, interval="4h"):
     e20 = ind.ema(closes, 20)[-1]
     e50 = ind.ema(closes, 50)[-1]
     m, sig, _ = ind.macd(closes)
+    trend_rsi = round(float(ind.rsi(closes, 14) or 50.0), 2)
     if closes[-1] > e20 > e50 and m[-1] >= sig[-1]:
-        out = {"state": "BULLISH", "score": 12, "tf": used_tf}
+        out = {"state": "BULLISH", "score": 12, "tf": used_tf, "rsi": trend_rsi}
     elif closes[-1] < e20 < e50 and m[-1] < sig[-1]:
-        out = {"state": "BEARISH", "score": -10, "tf": used_tf}
+        out = {"state": "BEARISH", "score": -10, "tf": used_tf, "rsi": trend_rsi}
     else:
-        out = {"state": "MIXED", "score": 3, "tf": used_tf}
+        out = {"state": "MIXED", "score": 3, "tf": used_tf, "rsi": trend_rsi}
     with _TREND_LOCK:
         _TREND_CACHE[cache_key] = (now, dict(out))
     return out
@@ -343,6 +344,10 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
         htf_used = trend.get("tf", htf)
         if bool((cfg or {}).get("signal_block_bearish_regime", True)) and trend["state"] == "BEARISH":
             return _audit_reject(audit, "bearish_trend")
+        if interval == "1h" and trend.get("rsi") is not None:
+            min_htf_rsi = float((cfg or {}).get("min_trend_rsi_1h", 42.0) or 0.0)
+            if min_htf_rsi > 0 and float(trend["rsi"]) < min_htf_rsi:
+                return _audit_reject(audit, "weak_htf_rsi")
 
         structure = structure_snapshot(closes, highs, lows)
         cfg_require_retest = bool(cfg.get("signal_require_retest", False)) if cfg else False

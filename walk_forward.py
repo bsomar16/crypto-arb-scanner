@@ -14,6 +14,8 @@ from typing import Any, Callable, Iterable, Sequence
 import json
 import os
 
+import risk_engine
+
 
 DEFAULT_TRAIN_BARS = 2000
 DEFAULT_TEST_BARS = 500
@@ -150,10 +152,37 @@ def evaluate_windows(
         vals = [bool((t.get("milestones") or {}).get(str(pct))) for t in all_trades]
         milestone_rates[str(pct)] = sum(vals) / len(vals) * 100.0 if vals else 0.0
 
+    def _risk_parity_metrics(items: Sequence[dict[str, Any]]) -> dict[str, Any]:
+        r_mults = [float(t["r_multiple"]) for t in items if t.get("r_multiple") is not None]
+        rp_rets = [float(t["risk_parity_ret_pct"]) for t in items if t.get("risk_parity_ret_pct") is not None]
+        if not rp_rets:
+            return {
+                "r_expectancy": None,
+                "risk_parity_pf": None,
+                "risk_parity_net_expectancy_pct": None,
+                "risk_parity_max_drawdown_pct": 0.0,
+            }
+        rp_gw = sum(r for r in rp_rets if r > 0)
+        rp_gl = abs(sum(r for r in rp_rets if r <= 0))
+        rp_pf = (rp_gw / rp_gl) if rp_gl > 0 else (float("inf") if rp_gw > 0 else 0.0)
+        rp_eq = rp_peak = rp_mdd = 0.0
+        for r in rp_rets:
+            rp_eq += r
+            if rp_eq > rp_peak:
+                rp_peak = rp_eq
+            rp_mdd = max(rp_mdd, rp_peak - rp_eq)
+        return {
+            "r_expectancy": round(mean(r_mults), 4) if r_mults else None,
+            "risk_parity_pf": round(rp_pf, 3) if rp_pf != float("inf") else None,
+            "risk_parity_net_expectancy_pct": round(mean(rp_rets), 4),
+            "risk_parity_max_drawdown_pct": round(rp_mdd, 2),
+        }
+
     def _trade_metrics(items):
         rets = [float(t["ret_pct"]) for t in items if t.get("ret_pct") is not None]
+        rp = _risk_parity_metrics(items)
         if not rets:
-            return {"profit_factor": None, "net_expectancy_pct": None, "avg_win_pct": None, "avg_loss_pct": None, "max_drawdown_pct": 0.0}
+            return {"profit_factor": None, "net_expectancy_pct": None, "avg_win_pct": None, "avg_loss_pct": None, "max_drawdown_pct": 0.0, **rp}
         pos_rets = [r for r in rets if r > 0]
         neg_rets = [r for r in rets if r <= 0]
         gw = sum(pos_rets)
@@ -173,6 +202,7 @@ def evaluate_windows(
             "avg_win_pct": round(mean(pos_rets), 3) if pos_rets else None,
             "avg_loss_pct": round(mean(neg_rets), 3) if neg_rets else None,
             "max_drawdown_pct": round(mdd, 2),
+            **rp,
         }
 
     metrics = _trade_metrics(all_trades)
@@ -203,6 +233,10 @@ def evaluate_windows(
             "avg_win_pct": metrics["avg_win_pct"],
             "avg_loss_pct": metrics["avg_loss_pct"],
             "max_drawdown_pct": metrics["max_drawdown_pct"],
+            "r_expectancy": metrics["r_expectancy"],
+            "risk_parity_pf": metrics["risk_parity_pf"],
+            "risk_parity_net_expectancy_pct": metrics["risk_parity_net_expectancy_pct"],
+            "risk_parity_max_drawdown_pct": metrics["risk_parity_max_drawdown_pct"],
             "signals_per_week": round(len(all_trades) / span_weeks, 2) if span_weeks > 0 else None,
             "avg_mfe_pct": avg("mfe_pct"),
             "avg_mae_pct": avg("mae_pct"),
@@ -251,11 +285,17 @@ def summarize_by_regime(trades: Sequence[dict[str, Any]]) -> dict[str, dict[str,
         gl = abs(sum(r for r in rets if r <= 0))
         mfe = [float(t["mfe_pct"]) for t in items if t.get("mfe_pct") is not None]
         mae = [float(t["mae_pct"]) for t in items if t.get("mae_pct") is not None]
+        r_mults = [float(t["r_multiple"]) for t in items if t.get("r_multiple") is not None]
+        rp_rets = [float(t["risk_parity_ret_pct"]) for t in items if t.get("risk_parity_ret_pct") is not None]
+        rp_gw = sum(r for r in rp_rets if r > 0)
+        rp_gl = abs(sum(r for r in rp_rets if r <= 0))
         result[regime] = {"signals": len(items), "closed": len(closed), "wins": wins,
                           "losses": len(closed)-wins,
                           "win_pct": wins / len(closed) * 100.0 if closed else None,
                           "profit_factor": round(gw / gl, 3) if gl > 0 else (None if gw == 0 else 999.0),
                           "net_expectancy_pct": round(mean(rets), 4) if rets else None,
+                          "r_expectancy": round(mean(r_mults), 4) if r_mults else None,
+                          "risk_parity_pf": round(rp_gw / rp_gl, 3) if rp_gl > 0 else (None if rp_gw == 0 else 999.0),
                           "avg_mfe_pct": mean(mfe) if mfe else None,
                           "avg_mae_pct": mean(mae) if mae else None}
     return result
@@ -328,6 +368,7 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
     rsi_max = iv_def["rsi_max"]
     max_upper_wick = float(cfg.get("absorption_max_upper_wick", 0.30) or 0.30)
     min_ema20_atr = float(cfg.get("absorption_min_ema20_atr", -2.5))
+    min_trend_rsi_1h = float(cfg.get("min_trend_rsi_1h", 42.0) or 0.0)
     horizon = int(backtest.HORIZON_BARS.get(interval, 48))
     next_allowed_i = {"idx": -1}
 
@@ -345,7 +386,7 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
             btc_trend_rows=eligible_btc,
             max_atr_pct=max_atr_pct, min_body_ratio=min_body_ratio,
             max_upper_wick=max_upper_wick, min_ema20_atr=min_ema20_atr,
-            rsi_max=rsi_max,
+            rsi_max=rsi_max, min_trend_rsi_1h=min_trend_rsi_1h,
         )
 
     def outcome_fn(i, signal, all_rows):
@@ -358,6 +399,13 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
         result["target"] = signal.get("target")
         result["potential_pct"] = signal.get("potential_pct")
         result["rr"] = signal.get("rr")
+        result["risk_pct"] = float(signal.get("risk_pct") or 0.0)
+        result["r_multiple"] = risk_engine.r_multiple(result.get("ret_pct", 0.0), result["risk_pct"])
+        result["risk_parity_ret_pct"] = risk_engine.risk_parity_return_pct(
+            result.get("ret_pct", 0.0),
+            result["risk_pct"],
+            float(cfg.get("risk_per_trade_pct", 1.0) or 1.0),
+        )
         result["market_regime"] = signal.get("trend_4h", "UNKNOWN")
         return result
 
@@ -404,6 +452,10 @@ def summarize_intervals(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
         rets = [float(t["ret_pct"]) for t in trades if t.get("ret_pct") is not None]
         gw = sum(r for r in rets if r > 0)
         gl = abs(sum(r for r in rets if r <= 0))
+        r_mults = [float(t["r_multiple"]) for t in trades if t.get("r_multiple") is not None]
+        rp_rets = [float(t["risk_parity_ret_pct"]) for t in trades if t.get("risk_parity_ret_pct") is not None]
+        rp_gw = sum(r for r in rp_rets if r > 0)
+        rp_gl = abs(sum(r for r in rp_rets if r <= 0))
         intervals_out[inv] = {
             "symbols": len(items),
             "signals": len(trades),
@@ -413,6 +465,8 @@ def summarize_intervals(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
             "win_pct": round(wins / len(closed) * 100.0, 2) if closed else None,
             "profit_factor": round(gw / gl, 3) if gl > 0 else (None if gw == 0 else 999.0),
             "net_expectancy_pct": round(mean(rets), 4) if rets else None,
+            "r_expectancy": round(mean(r_mults), 4) if r_mults else None,
+            "risk_parity_pf": round(rp_gw / rp_gl, 3) if rp_gl > 0 else (None if rp_gw == 0 else 999.0),
             "span_weeks": span_weeks,
             "signals_per_week": sig_rate,
         }
