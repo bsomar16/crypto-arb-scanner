@@ -18,9 +18,11 @@ def classify_regime(btc_closes, breadth_pct, atr_pct=None):
 
     e20 = ema(closes, 20)[-1]
     e50 = ema(closes, 50)[-1]
-    short = closes[-5]
-    long = closes[-20]
-    momentum = (short / long - 1.0) * 100.0 if long else 0.0
+    latest = closes[-1]
+    base_12 = closes[-13]
+    base_20 = closes[-20]
+    momentum_12 = (latest / base_12 - 1.0) * 100.0 if base_12 else 0.0
+    momentum_20 = (latest / base_20 - 1.0) * 100.0 if base_20 else 0.0
     trend_spread_pct = (e20 / e50 - 1.0) * 100.0 if e50 else 0.0
     breadth = float(breadth_pct or 0.0)
     vol = float(atr_pct or 0.0)
@@ -32,11 +34,11 @@ def classify_regime(btc_closes, breadth_pct, atr_pct=None):
     else:
         volatility = "NORMAL"
 
-    if closes[-1] > e20 > e50 and trend_spread_pct >= 0.25 and momentum >= 2.0 and breadth >= 55:
+    if closes[-1] > e20 > e50 and trend_spread_pct >= 0.25 and momentum_12 >= 2.0 and breadth >= 55:
         state = "BULL_EXPANSION"
     elif closes[-1] > e20 and e20 > e50 and trend_spread_pct >= 0.25 and breadth >= 45:
         state = "BULLISH"
-    elif closes[-1] < e20 < e50 and trend_spread_pct <= -0.25 and momentum <= -2.0 and breadth <= 45:
+    elif closes[-1] < e20 < e50 and trend_spread_pct <= -0.25 and momentum_12 <= -2.0 and breadth <= 45:
         state = "BEAR_EXPANSION"
     elif closes[-1] < e20 and e20 < e50 and trend_spread_pct <= -0.25 and breadth <= 55:
         state = "BEARISH"
@@ -57,7 +59,8 @@ def classify_regime(btc_closes, breadth_pct, atr_pct=None):
         "breadth_pct": round(breadth, 1),
         "volatility": volatility,
         "atr_pct": round(vol, 2),
-        "momentum_20": round(momentum, 2),
+        "momentum_12": round(momentum_12, 2),
+        "momentum_20": round(momentum_20, 2),
         "score_modifier": modifier,
     }
 
@@ -69,7 +72,11 @@ def is_buy_regime_blocked(regime):
     state = str(regime.get("state", "UNKNOWN")).upper()
     btc_trend = str(regime.get("btc_trend", "UNKNOWN")).upper()
     volatility = str(regime.get("volatility", "UNKNOWN")).upper()
-    momentum = float(regime.get("momentum_20", 0.0) or 0.0)
+    momentum = (
+        float(regime["momentum_12"])
+        if regime.get("momentum_12") is not None
+        else float(regime.get("momentum_20", 0.0) or 0.0)
+    )
     breadth = float(regime.get("breadth_pct", 50.0) or 50.0)
 
     if state in ("BEARISH", "BEAR_EXPANSION"):
