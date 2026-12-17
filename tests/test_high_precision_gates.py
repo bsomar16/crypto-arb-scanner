@@ -102,8 +102,8 @@ class HighPrecisionGatesTests(unittest.TestCase):
 
     def test_backtest_evaluate_partial_tp_parity(self):
         # Bar 0: entry=100, stop=97, t1=102, t2=104, target=107
-        # Bar 1: hits TP1 (high=102.5, low=99.5, close=102.0) -> 50% locked at +2%, BE SL -> 100.35
-        # Bar 2: drops to BE SL (low=100.2, high=102.0, close=100.3) -> exits remaining 50% at 100.35 -> WIN
+        # Bar 1: hits TP1 (high=102.5, low=99.5, close=102.0) -> 40% locked at +2%, BE SL -> 100.35
+        # Bar 2: drops to BE SL (low=100.2, high=102.0, close=100.3) -> exits remaining 60% at 100.35 -> WIN
         rows = [
             [0, 100, 100.5, 99.5, 100, 1000],
             [1, 100, 102.5, 99.5, 102, 1000],
@@ -113,7 +113,7 @@ class HighPrecisionGatesTests(unittest.TestCase):
         res = backtest._evaluate(rows, 0, sig, 5, legacy_mode=False)
         self.assertEqual(res["outcome"], "WIN")
         self.assertTrue(res["tp1_hit"])
-        self.assertAlmostEqual(res["ret_pct"], 0.875, places=4)
+        self.assertAlmostEqual(res["ret_pct"], 0.71, places=4)
 
     def test_correlation_burst_protection(self):
         ranked = [
@@ -363,7 +363,7 @@ class HighPrecisionGatesTests(unittest.TestCase):
         signal = {"entry": 100.0, "stop": 96.5, "t1": 100.85, "t2": 102.2, "target": 103.8, "atr": 0.7}
         res = backtest._evaluate(rows, 0, signal, 5, legacy_mode=False)
         self.assertEqual(res["outcome"], "WIN")
-        self.assertGreater(res["ret_pct"], 0.25)
+        self.assertGreater(res["ret_pct"], 0.20)
 
     def test_risk_parity_r_multiple_and_drawdown(self):
         self.assertAlmostEqual(risk_engine.r_multiple(-8.5, 8.5), -1.0, places=4)
@@ -453,6 +453,111 @@ class HighPrecisionGatesTests(unittest.TestCase):
             msg = outcome_attribution.format_scorecard_message(card)
             self.assertIn("WEEKLY SCORECARD", msg)
             self.assertIn("COLLECTING (1 / 100", msg)
+
+    def test_dynamic_5tp_scaling_ceilings_and_3tp_backcompat(self):
+        # 1d high-vol bull breakout scales much higher (up to <= +200%) than 15m sideways (<= +15%)
+        dyn_1d = signals.compute_dynamic_5tp(
+            100.0, 15.0, "1d", strategy_name="SQUEEZE_BREAKOUT", trend_state="BULL_EXPANSION", cfg={"tp_cap_1d_pct": 200.0}
+        )
+        dyn_15m = signals.compute_dynamic_5tp(
+            100.0, 2.0, "15m", strategy_name="ABSORPTION_BOUNCE", trend_state="MIXED", cfg={"tp_cap_15m_pct": 15.0}
+        )
+        self.assertLessEqual(dyn_1d["t5"], 300.0)
+        self.assertGreater(dyn_1d["t5"], dyn_1d["t3"])
+        self.assertLessEqual(dyn_15m["t5"], 115.0)
+        self.assertLess(dyn_15m["t5"], dyn_1d["t5"])
+        self.assertTrue(dyn_15m["t1"] < dyn_15m["t2"] < dyn_15m["t3"] <= dyn_15m["t4"] <= dyn_15m["t5"])
+
+        # Backwards compatible 3-TP partial exit still works without tp4/tp5 keys
+        pos3 = {"entry": 100.0, "sl": 97.0, "tp1": 102.0, "tp2": 104.0, "tp3": 106.0}
+        out3 = partial_tp.apply_partial_exit(pos3, "tp3", 106.0, cfg={"tp1_allocation_pct": 50, "tp2_allocation_pct": 30, "tp3_allocation_pct": 20})
+        self.assertEqual(out3["remaining_fraction"], 0.0)
+
+    def test_5tp_barbell_climax_trail_and_profit_protected_no_expiry(self):
+        cfg5 = {
+            "tp1_allocation_pct": 40, "tp2_allocation_pct": 25, "tp3_allocation_pct": 15,
+            "tp4_allocation_pct": 10, "tp5_allocation_pct": 10,
+            "move_sl_to_breakeven": True, "breakeven_buffer_pct": 0.35,
+            "trailing_stop_enabled": True, "trailing_after_tp2": False, "trailing_after_tp3": True,
+            "runner_trail_atr_mult": 2.5, "climax_trail_atr_mult": 1.0, "profit_protected_no_expiry": True,
+        }
+        pos5 = {
+            "position_id": "p5", "coin": "SUI", "interval": "1h", "status": "open",
+            "entry": 100.0, "entry_ts": "2020-01-01T00:00:00+00:00",
+            "sl": 97.0, "tp1": 102.0, "tp2": 105.0, "tp3": 108.0, "tp4": 115.0, "tp5": 125.0,
+            "atr": 2.0, "tp1_hit": False, "tp2_hit": False, "tp3_hit": False, "tp4_hit": False, "tp5_hit": False,
+            "notification_enabled": True, "notification_version": 2,
+        }
+        with patch.object(position_status.store, "position_event"), patch.object(position_status.trade_journal, "record"):
+            position_status._apply_tp(pos5, "tp1", 102.0, cfg=cfg5)
+            self.assertAlmostEqual(pos5["remaining_fraction"], 0.60, places=4)
+            # Not expired even if old once tp1_hit=True and profit_protected_no_expiry=True
+            saved = []
+            with patch.object(position_status.position_state, "migrate_positions", return_value=0), \
+                 patch.object(position_status.positions, "load", return_value=[pos5]), \
+                 patch.object(position_status.positions, "save", side_effect=saved.append), \
+                 patch.object(position_status.positions, "_public_price", return_value=103.0), \
+                 patch.object(position_status, "_load_notifications", return_value={}):
+                position_status.run_cycle("tok", "cid", cfg5)
+            self.assertEqual(saved[0][0]["status"], "open")
+
+            position_status._apply_tp(pos5, "tp2", 105.0, cfg=cfg5)
+            position_status._apply_tp(pos5, "tp3", 108.0, cfg=cfg5)
+        self.assertAlmostEqual(pos5["remaining_fraction"], 0.20, places=4)
+        # Wide 2.5x ATR trail at 112 -> sl = 112 - 5 = 107.0
+        self.assertTrue(partial_tp.ratchet_trailing_stop(pos5, 112.0, cfg=cfg5, vol_x=1.2, upper_wick=0.1))
+        self.assertAlmostEqual(pos5["sl"], 107.0, places=4)
+        # Blow-off climax exhaustion tightens to 1.0x ATR -> 112 - 2 = 110.0
+        self.assertTrue(partial_tp.ratchet_trailing_stop(pos5, 112.0, cfg=cfg5, vol_x=4.5, upper_wick=0.55))
+        self.assertAlmostEqual(pos5["sl"], 110.0, places=4)
+
+    def test_orderbook_ask_wall_veto_obi_telegram_5tp_and_ml_features(self):
+        cfg = {
+            "orderbook_depth_limit": 20, "orderbook_max_spread_pct": 0.20,
+            "default_position_notional_usdt": 300.0, "orderbook_min_depth_mult": 1.0,
+            "orderbook_max_ask_wall_ratio": 3.0, "orderbook_wall_window_pct": 0.8,
+        }
+        # Heavy ask wall within +0.8% must be rejected
+        wall_book = {
+            "bids": [["100.0", "5.0"]],
+            "asks": [["100.1", "5.0"], ["100.4", "20.0"]],
+        }
+        with patch.object(scanner, "http_json", return_value=wall_book):
+            ok, reason, meta = scanner._check_orderbook_liquidity("SOL", cfg)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "orderbook_ask_wall")
+            self.assertGreaterEqual(meta["ask_wall_ratio"], 3.0)
+
+        # Positive bid support OBI >= 0.20 passes with positive obi_1pct
+        bid_book = {
+            "bids": [["100.0", "15.0"], ["99.6", "10.0"]],
+            "asks": [["100.1", "5.0"], ["100.5", "2.0"]],
+        }
+        with patch.object(scanner, "http_json", return_value=bid_book):
+            ok, reason, meta = scanner._check_orderbook_liquidity("SOL", cfg)
+            self.assertTrue(ok)
+            self.assertEqual(reason, "ok")
+            self.assertGreaterEqual(meta["obi_1pct"], 0.20)
+
+        # 5-TP concise Telegram card
+        msg_5tp = "\n".join(scanner._signal_message({
+            "coin": "SUI", "interval": "1d", "trend_4h": "BULLISH", "trend_tf": "1d",
+            "market_regime": "BULLISH", "entry": 1.0, "stop": 0.92,
+            "t1": 1.08, "t2": 1.18, "t3": 1.35, "t4": 1.65, "t5": 2.20,
+        }))
+        self.assertIn("TP4:", msg_5tp)
+        self.assertIn("TP5:", msg_5tp)
+        self.assertNotIn("Score", msg_5tp)
+
+        # ML feature vector includes 4 new features
+        for col in ("rs_btc_6bar", "vol_compression", "taker_buy_ratio", "obi_1pct"):
+            self.assertIn(col, ml_classifier.FEATURE_COLUMNS)
+        clf = ml_classifier.MLClassifier()
+        vec = clf.extract_features({
+            "price": 100.0, "rs_btc_6bar": 0.04, "vol_compression": 0.72,
+            "taker_buy_ratio": 0.61, "obi_1pct": 0.35,
+        })
+        self.assertEqual(vec.shape[1], len(ml_classifier.FEATURE_COLUMNS))
 
 
 if __name__ == "__main__":

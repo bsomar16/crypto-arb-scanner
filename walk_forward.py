@@ -357,7 +357,7 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
     iv_def = backtest.interval_risk_defaults(interval, cfg)
     min_vol_x = float(cfg.get("buy_min_vol_x", 1.15 if legacy_mode else 1.05))
     min_potential = float(cfg.get("signal_min_potential_pct", 5.0 if legacy_mode else 1.2))
-    max_potential = float(cfg.get("signal_max_potential_pct", 80.0 if legacy_mode else 40.0))
+    max_potential = float(cfg.get("signal_max_potential_pct", 80.0 if legacy_mode else 200.0))
     min_score = float(cfg.get("signal_min_score", 55.0 if legacy_mode else 58.0))
     min_rr = float(cfg.get("signal_min_rr", 1.5 if legacy_mode else 1.4))
     require_retest = bool(cfg.get("signal_require_retest", False)) and not legacy_mode
@@ -406,7 +406,10 @@ def run_symbol(symbol: str, interval: str, cfg: dict[str, Any] | None = None,
             result["risk_pct"],
             float(cfg.get("risk_per_trade_pct", 1.0) or 1.0),
         )
+        result["interval"] = interval
         result["market_regime"] = signal.get("trend_4h", "UNKNOWN")
+        if signal.get("t5") is not None and signal.get("entry"):
+            result["tp5_pct"] = round(((float(signal["t5"]) / float(signal["entry"])) - 1.0) * 100.0, 2)
         return result
 
     return {

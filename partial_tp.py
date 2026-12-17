@@ -18,9 +18,17 @@ class TPPlan:
     tp3_allocation_pct: float = 40.0
     move_sl_to_breakeven: bool = True
     breakeven_buffer_pct: float = 0.0
+    tp4_allocation_pct: float = 0.0
+    tp5_allocation_pct: float = 0.0
 
     def validate(self) -> None:
-        values = (self.tp1_allocation_pct, self.tp2_allocation_pct, self.tp3_allocation_pct)
+        values = (
+            self.tp1_allocation_pct,
+            self.tp2_allocation_pct,
+            self.tp3_allocation_pct,
+            self.tp4_allocation_pct,
+            self.tp5_allocation_pct,
+        )
         if any(v < 0 or v > 100 for v in values):
             raise ValueError("TP allocations must be between 0 and 100 percent")
         if abs(sum(values) - 100.0) > 1e-9:
@@ -36,6 +44,8 @@ class TPPlan:
             tp3_allocation_pct=float(cfg.get("tp3_allocation_pct", 40.0)),
             move_sl_to_breakeven=bool(cfg.get("move_sl_to_breakeven", True)),
             breakeven_buffer_pct=float(cfg.get("breakeven_buffer_pct", 0.0)),
+            tp4_allocation_pct=float(cfg.get("tp4_allocation_pct", 0.0)),
+            tp5_allocation_pct=float(cfg.get("tp5_allocation_pct", 0.0)),
         )
         plan.validate()
         return plan
@@ -48,6 +58,8 @@ class TPState:
     tp1_hit: bool = False
     tp2_hit: bool = False
     tp3_hit: bool = False
+    tp4_hit: bool = False
+    tp5_hit: bool = False
     sl: Optional[float] = None
     breakeven_activated: bool = False
 
@@ -66,6 +78,8 @@ def _allocation(plan: TPPlan, target: str) -> float:
         "tp1": plan.tp1_allocation_pct,
         "tp2": plan.tp2_allocation_pct,
         "tp3": plan.tp3_allocation_pct,
+        "tp4": plan.tp4_allocation_pct,
+        "tp5": plan.tp5_allocation_pct,
     }[target]
 
 
@@ -76,7 +90,7 @@ def hit_target(state: TPState, plan: TPPlan, target: str, entry_price: float) ->
     entry quantity, so repeated monitor polls remain idempotent.
     """
     plan.validate()
-    if target not in {"tp1", "tp2", "tp3"}:
+    if target not in {"tp1", "tp2", "tp3", "tp4", "tp5"}:
         raise ValueError("unknown TP target")
     if entry_price <= 0:
         raise ValueError("entry_price must be positive")
@@ -113,7 +127,7 @@ def apply_partial_exit(
     cfg: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Apply partial TP allocation, breakeven SL move (+fee buffer), and leg tracking on a position dict."""
-    if target not in {"tp1", "tp2", "tp3"}:
+    if target not in {"tp1", "tp2", "tp3", "tp4", "tp5"}:
         raise ValueError("unknown TP target")
     cfg = cfg or {}
     entry = float(pos.get("entry") or 0.0)
@@ -123,13 +137,16 @@ def apply_partial_exit(
         tp3_allocation_pct=float(cfg.get("tp3_allocation_pct", 20.0)),
         move_sl_to_breakeven=bool(cfg.get("move_sl_to_breakeven", True)),
         breakeven_buffer_pct=float(cfg.get("breakeven_buffer_pct", 0.0)),
+        tp4_allocation_pct=float(cfg.get("tp4_allocation_pct", 0.0)),
+        tp5_allocation_pct=float(cfg.get("tp5_allocation_pct", 0.0)),
     )
     plan.validate()
 
     remaining = float(pos.get("remaining_fraction", 1.0) if pos.get("remaining_fraction") is not None else 1.0)
     alloc_frac = _allocation(plan, target) / 100.0
     exit_frac = min(remaining, alloc_frac)
-    if target == "tp3":
+    has_5tp = (pos.get("tp4") is not None or pos.get("tp5") is not None or plan.tp4_allocation_pct > 0 or plan.tp5_allocation_pct > 0)
+    if target == "tp5" or (target == "tp3" and not has_5tp):
         exit_frac = remaining
 
     legs = list(pos.get("realized_legs") or [])
@@ -160,15 +177,27 @@ def apply_partial_exit(
     }
 
 
-def ratchet_trailing_stop(pos: Dict[str, Any], price: float, cfg: Optional[Dict[str, Any]] = None) -> bool:
-    """Monotonically trail stop-loss after TP2 (or TP1) using ATR distance above breakeven floor."""
+def ratchet_trailing_stop(
+    pos: Dict[str, Any],
+    price: float,
+    cfg: Optional[Dict[str, Any]] = None,
+    vol_x: float = 0.0,
+    upper_wick: float = 0.0,
+    rsi: Optional[float] = None,
+) -> bool:
+    """Monotonically trail stop-loss after TP3 (or TP2/TP1) with climax tightening."""
     cfg = cfg or {}
     if not bool(cfg.get("trailing_stop_enabled", True)):
         return False
+    require_tp3 = bool(cfg.get("trailing_after_tp3", False))
     require_tp2 = bool(cfg.get("trailing_after_tp2", True))
-    if require_tp2 and not pos.get("tp2_hit"):
-        return False
-    if not require_tp2 and not pos.get("tp1_hit"):
+    if require_tp3:
+        if not pos.get("tp3_hit"):
+            return False
+    elif require_tp2:
+        if not pos.get("tp2_hit"):
+            return False
+    elif not pos.get("tp1_hit"):
         return False
     entry = float(pos.get("entry") or 0.0)
     if entry <= 0.0 or price <= 0.0:
@@ -176,7 +205,15 @@ def ratchet_trailing_stop(pos: Dict[str, Any], price: float, cfg: Optional[Dict[
     peak = max(float(pos.get("peak_price") or entry), float(price))
     pos["peak_price"] = peak
     atr_val = float(pos.get("atr") or 0.0)
-    trail_mult = float(cfg.get("trailing_atr_mult", 1.8) or 1.8)
+    if pos.get("tp3_hit"):
+        trail_mult = float(cfg.get("runner_trail_atr_mult", 2.5) or 2.5)
+        climax = (float(vol_x or 0.0) >= 4.0 and float(upper_wick or 0.0) >= 0.45) or (
+            rsi is not None and float(rsi) > 82.0
+        )
+        if climax:
+            trail_mult = float(cfg.get("climax_trail_atr_mult", 1.0) or 1.0)
+    else:
+        trail_mult = float(cfg.get("trailing_atr_mult", 1.8) or 1.8)
     trail_dist = (atr_val * trail_mult) if atr_val > 0.0 else (peak * 0.012)
     be_buf = float(cfg.get("breakeven_buffer_pct", 0.0) or 0.0)
     be_floor = entry * (1.0 + be_buf / 100.0)

@@ -20,6 +20,9 @@ VALID_INTERVALS = {"5m", "15m", "1h", "4h", "1d"}
 _TREND_CACHE = {}
 _TREND_LOCK = threading.Lock()
 _TREND_CACHE_TTL_SEC = 60.0
+_BTC_RET6_CACHE = {}
+_BTC_RET6_LOCK = threading.Lock()
+_BTC_RET6_TTL_SEC = 120.0
 
 # Strategy-specific BUY profiles. 24h volume remains a liquidity filter only.\n# Recall is intentionally relaxed modestly; core entry confirmation, R:R, target\n# envelope, regime protection, and outcome-aware adaptive screening remain hard gates.\n# These are not an 80% win-rate guarantee; precision is validated out-of-sample.
 STRATEGY_PROFILES = {
@@ -194,6 +197,112 @@ def _trend_filter(coin, interval="4h"):
     with _TREND_LOCK:
         _TREND_CACHE[cache_key] = (now, dict(out))
     return out
+
+
+def _btc_ret6_cached(interval="1h"):
+    """Fetch closed-candle BTC 6-bar return with TTL cache; returns None on failure."""
+    now = time.monotonic()
+    with _BTC_RET6_LOCK:
+        cached = _BTC_RET6_CACHE.get(interval)
+        if cached and (now - cached[0]) < _BTC_RET6_TTL_SEC:
+            return cached[1]
+    try:
+        data = _fetch_klines("BTC", interval, 16, min_len=9)
+        if not data or len(data) < 9:
+            return None
+        # Exclude forming candle cleanly
+        closed = data[:-1]
+        if len(closed) < 7 or float(closed[-7][4]) <= 0:
+            return None
+        ret6 = (float(closed[-1][4]) / float(closed[-7][4])) - 1.0
+    except Exception:
+        return None
+    with _BTC_RET6_LOCK:
+        _BTC_RET6_CACHE[interval] = (now, ret6)
+    return ret6
+
+
+def compute_dynamic_5tp(
+    price,
+    atr_val,
+    interval,
+    strategy_name="ABSORPTION_BOUNCE",
+    trend_state="MIXED",
+    swing_highs=None,
+    cfg=None,
+    params=None,
+):
+    """Compute dynamic Barbell 5-TP targets scaled by ATR, strategy, regime, and resistance."""
+    cfg = cfg or {}
+    params = params or {}
+    px = float(price)
+    a = max(float(atr_val or 0.0), px * 0.002)
+
+    tp1_atr = float(params.get("tp1_atr", 1.05 if interval == "1d" else 1.0))
+    tp1_min_pct = float(params.get("tp1_min_pct", 0.0115))
+    tp2_atr = float(params.get("tp2_atr", 2.4))
+    tp3_atr = float(params.get("tp3_atr", 4.0 if interval == "4h" else (4.8 if interval == "1d" else 3.8)))
+
+    t1 = max(px * (1.0 + tp1_min_pct), px + tp1_atr * a)
+    t2 = max(t1 * 1.008, px + tp2_atr * a)
+
+    strat_mults = {
+        "ABSORPTION_BOUNCE": 1.00,
+        "LIQUIDITY_SWEEP": 1.25,
+        "SQUEEZE_BREAKOUT": 1.60,
+    }
+    regime_mults = {
+        "SIDEWAYS": 0.85,
+        "MIXED": 0.85,
+        "NEUTRAL": 0.85,
+        "BEARISH": 0.85,
+        "BULLISH": 1.15,
+        "BULL_EXPANSION": 1.50,
+    }
+    tf_expansions = {"5m": 1.0, "15m": 1.0, "1h": 1.2, "4h": 1.5, "1d": 2.2}
+    strat_m = strat_mults.get(str(strategy_name or "").upper(), 1.00)
+    reg_m = regime_mults.get(str(trend_state or "MIXED").upper(), 0.85)
+    tf_exp = tf_expansions.get(interval, 1.0)
+    dyn_scale = strat_m * reg_m
+
+    default_caps = {"15m": 15.0, "1h": 35.0, "4h": 100.0, "1d": 200.0}
+    cap_pct = float(cfg.get(f"tp_cap_{interval}_pct", default_caps.get(interval, 15.0)) or default_caps.get(interval, 15.0))
+    cap_px = px * (1.0 + cap_pct / 100.0)
+
+    t3_floor = max(t2 * 1.008, px + tp3_atr * a)
+    t3_raw = max(t3_floor, px + tp3_atr * dyn_scale * a)
+    t4_raw = max(t3_raw * 1.012, px + 6.5 * dyn_scale * tf_exp * a)
+    t5_raw = max(t4_raw * 1.015, px + 11.5 * dyn_scale * tf_exp * a)
+
+    highs_sorted = sorted(float(h) for h in (swing_highs or []) if h and float(h) > t2)
+
+    def _snap(raw_lvl, floor_lvl):
+        chosen = raw_lvl
+        for res in highs_sorted:
+            if raw_lvl * 0.90 <= res <= raw_lvl * 1.08:
+                snapped = res * 0.995
+                if snapped >= floor_lvl:
+                    chosen = snapped
+                    break
+        return min(cap_px, max(floor_lvl, chosen))
+
+    t1 = min(cap_px, t1)
+    t2 = min(cap_px, max(t1, t2))
+    t3 = _snap(t3_raw, min(cap_px, t3_floor))
+    t4 = _snap(t4_raw, min(cap_px, max(t3 * 1.005, t3)))
+    t5 = _snap(t5_raw, min(cap_px, max(t4 * 1.005, t4)))
+    t3 = min(t3, cap_px)
+    t4 = min(max(t4, t3), cap_px)
+    t5 = min(max(t5, t4), cap_px)
+    return {
+        "t1": t1,
+        "t2": t2,
+        "t3": t3,
+        "t4": t4,
+        "t5": t5,
+        "cap_pct": cap_pct,
+        "dyn_scale": round(dyn_scale, 3),
+    }
 
 
 def _setup_type(price,resistance,support,e20,vol_ratio,macd_rising,rsi):
@@ -447,14 +556,32 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
         stop_dist = min(max(stop_atr * a, price * params["min_stop_pct"]), price * params["max_stop_pct"])
         stop = price - stop_dist
         risk_pct = _pct(price, stop)
-        t1_base = max(price * (1.0 + params["tp1_min_pct"]), price + params["tp1_atr"] * a)
-        t2_base = max(t1_base * 1.008, price + params["tp2_atr"] * a)
-        t3_base = max(t2_base * 1.010, price + params["tp3_atr"] * a)
-        target = min(price * (1.0 + float(max_potential_pct) / 100.0), t3_base)
-        potential = _pct(target, price)
-        if potential < min_potential_pct:
+        swing_highs = [
+            highs[i] for i in range(1, len(highs) - 1)
+            if highs[i] >= highs[i - 1] and highs[i] >= highs[i + 1] and highs[i] > price
+        ]
+        if resistance > price:
+            swing_highs.append(resistance)
+        strategy_name = entry.get("entry_trigger") or setup
+        dyn5 = compute_dynamic_5tp(
+            price, a, interval,
+            strategy_name=strategy_name,
+            trend_state=trend["state"],
+            swing_highs=swing_highs,
+            cfg=cfg,
+            params=params,
+        )
+        max_env_px = price * (1.0 + float(max_potential_pct) / 100.0)
+        t1_base = dyn5["t1"]
+        t2_base = dyn5["t2"]
+        target = min(max_env_px, dyn5["t3"])
+        t4 = min(max_env_px, max(target, dyn5["t4"]))
+        t5 = min(max_env_px, max(t4, dyn5["t5"]))
+        potential_core = _pct(target, price)
+        if potential_core < min_potential_pct:
             return _audit_reject(audit, "target_potential")
-        rr = potential / risk_pct if risk_pct > 0 else 0
+        rr = potential_core / risk_pct if risk_pct > 0 else 0
+        potential = _pct(t5, price)
         if trend["state"] == "BEARISH" and (bool((cfg or {}).get("signal_block_bearish_regime", True)) or setup != "REVERSAL"):
             return _audit_reject(audit, "bearish_trend")
 
@@ -524,9 +651,12 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
             t1, t2, target = target_plan["t1"], target_plan["t2"], target_plan["t3"]
         else:
             t1, t2 = t1_base, t2_base
-        potential = _pct(target, price)
-        rr = potential / risk_pct if risk_pct > 0 else 0
-        if rr < effective_min_rr or potential < min_potential_pct or potential > max_potential_pct:
+        t4 = min(max_env_px, max(target, t4))
+        t5 = min(max_env_px, max(t4, t5))
+        potential_core = _pct(target, price)
+        potential = _pct(t5, price)
+        rr = potential_core / risk_pct if risk_pct > 0 else 0
+        if rr < effective_min_rr or potential_core < min_potential_pct or potential > max_potential_pct + 1e-6:
             return _audit_reject(audit, "target_quality")
         if target_plan["mode"] != "BASE":
             reasons.append(
@@ -534,12 +664,24 @@ def intraday_signal(coin, interval="15m", limit=180, min_vol_x=None, min_hour_vo
                 f"({target_plan['evidence_sample']} live outcomes)"
             )
 
+        atr50 = ind.atr(highs, lows, closes, 50) if len(closes) >= 52 else a
+        vol_compression = round(a / atr50, 4) if (atr50 and atr50 > 0) else 1.0
+        coin_ret6 = (closes[-1] / closes[-7] - 1.0) if (len(closes) >= 7 and closes[-7] > 0) else 0.0
+        if str(coin).upper() == "BTC":
+            rs_btc_6bar = 0.0
+        else:
+            btc_ret6 = _btc_ret6_cached(interval)
+            rs_btc_6bar = round(coin_ret6 - btc_ret6, 5) if btc_ret6 is not None else 0.0
+
         result = {
             "coin": coin, "interval": interval, "strategy": profile["kind"],
             "candle_open_time": int(data[-1][0]),
             "strategy_id": next(k for k, v in STRATEGY_PROFILES.items() if v is profile),
             "price": price, "entry": price, "stop": stop,
-            "t1": t1, "t2": t2, "t3": target, "target": target,
+            "t1": t1, "t2": t2, "t3": target, "t4": t4, "t5": t5, "target": t5,
+            "dynamic_tp_scale": dyn5["dyn_scale"], "tp_cap_pct": dyn5["cap_pct"],
+            "rs_btc_6bar": rs_btc_6bar, "vol_compression": vol_compression,
+            "taker_buy_ratio": round(float(tbr), 4) if tbr is not None else 0.5,
             "rsi": round(r, 1), "vol_x": round(vol_ratio, 2), "chg24": round(float(chg24 or 0), 2),
             "st": round(score, 1), "score": round(score, 1), "potential_pct": round(potential, 1),
             "risk_pct": round(risk_pct, 2), "rr": round(rr, 2), "atr": round(a, 6),

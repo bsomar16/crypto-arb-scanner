@@ -57,18 +57,33 @@ def _status_message(pos, price, terminal_event=None):
         progress = "Expired"
         sl_suffix = "⏰ *(Expired)*"
         target_closed = True
-    elif pos.get("tp3_hit"):
+    elif pos.get("tp5_hit") or (pos.get("tp3_hit") and pos.get("tp4") is None and pos.get("tp5") is None):
         progress = "All Targets Hit"
         sl_suffix = "🛡️ *(Moved to Breakeven)*" if pos.get("sl_breakeven") else "⛔"
         target_closed = False
+    elif pos.get("tp4_hit"):
+        progress = "TP4 Hit — Runner Trailing for TP5"
+        sl_suffix = "🛡️ *(Trailing Runner)*" if pos.get("trailing_active") else "🛡️ *(Moved to Breakeven)*"
+        target_closed = False
+    elif pos.get("tp3_hit"):
+        progress = "TP3 Hit — Runner Trailing for TP4 / TP5"
+        sl_suffix = "🛡️ *(Trailing Runner)*" if pos.get("trailing_active") else "🛡️ *(Moved to Breakeven)*"
+        target_closed = False
     elif pos.get("tp1_hit"):
-        progress = "TP1 Hit — Waiting for TP2 / TP3"
+        next_tp = "TP4 / TP5" if pos.get("tp4") is not None else "TP2 / TP3"
+        progress = f"TP1 Hit — Waiting for {next_tp}" if pos.get("tp2_hit") else "TP1 Hit — Waiting for TP2 / TP3"
         sl_suffix = "🛡️ *(Moved to Breakeven)*" if pos.get("sl_breakeven") else "⛔"
         target_closed = False
     else:
         progress = "Target Hit"
         sl_suffix = "⛔"
         target_closed = False
+
+    extra_lines = ""
+    if pos.get("tp4") is not None:
+        extra_lines += f"\n{_target_line('TP4', pos.get('tp4'), bool(pos.get('tp4_hit')), target_closed)}"
+    if pos.get("tp5") is not None:
+        extra_lines += f"\n{_target_line('TP5', pos.get('tp5'), bool(pos.get('tp5_hit')), target_closed)}"
 
     return (
         f"📊 <b>${coin} Trade Status</b>\n"
@@ -80,6 +95,7 @@ def _status_message(pos, price, terminal_event=None):
         f"{_target_line('TP1', pos.get('tp1'), bool(pos.get('tp1_hit')), target_closed)}\n"
         f"{_target_line('TP2', pos.get('tp2'), bool(pos.get('tp2_hit')), target_closed)}\n"
         f"{_target_line('TP3', pos.get('tp3'), bool(pos.get('tp3_hit')), target_closed)}"
+        f"{extra_lines}"
     )
 
 
@@ -94,6 +110,8 @@ def _apply_tp(pos, event, price, cfg=None):
         "target", pos["position_id"], coin=pos["coin"], status=pos["status"],
         target=event, price=price, pct=round(pct, 4),
         tp1_hit=pos.get("tp1_hit"), tp2_hit=pos.get("tp2_hit"), tp3_hit=pos.get("tp3_hit"),
+        tp4_hit=pos.get("tp4_hit") if pos.get("tp4") is not None else None,
+        tp5_hit=pos.get("tp5_hit") if pos.get("tp5") is not None else None,
     )
     if event == "tp1" and not be_before and pos.get("sl_breakeven"):
         trade_journal.record(
@@ -184,7 +202,7 @@ def run_cycle(token, chat_id, cfg):
         pid = str(existing.get("position_id", "") or "")
         if pid:
             sent = notifications.setdefault(pid, {})
-            for event in ("tp1", "tp2", "tp3"):
+            for event in ("tp1", "tp2", "tp3", "tp4", "tp5"):
                 if existing.get(f"{event}_hit"):
                     sent.setdefault(event, True)
 
@@ -209,18 +227,26 @@ def run_cycle(token, chat_id, cfg):
         partial_tp.ratchet_trailing_stop(pos, price, cfg)
 
         def _outcome_details():
+            hits = {
+                "t1": bool(pos.get("tp1_hit")),
+                "t2": bool(pos.get("tp2_hit")),
+                "t3": bool(pos.get("tp3_hit")),
+            }
+            if pos.get("tp4") is not None:
+                hits["t4"] = bool(pos.get("tp4_hit"))
+            if pos.get("tp5") is not None:
+                hits["t5"] = bool(pos.get("tp5_hit"))
             return {
-                "staged_targets": pos.get("staged_targets") or {"t1": pos.get("tp1"), "t2": pos.get("tp2"), "t3": pos.get("tp3")},
-                "staged_target_hits": {
-                    "t1": bool(pos.get("tp1_hit")),
-                    "t2": bool(pos.get("tp2_hit")),
-                    "t3": bool(pos.get("tp3_hit")),
+                "staged_targets": pos.get("staged_targets") or {
+                    k: v for k, v in (("t1", pos.get("tp1")), ("t2", pos.get("tp2")), ("t3", pos.get("tp3")), ("t4", pos.get("tp4")), ("t5", pos.get("tp5"))) if v is not None
                 },
+                "staged_target_hits": hits,
                 "realized_pnl_pct": pos.get("realized_pnl_pct"),
             }
 
         pos_expiry_days = max(expiry_days, float(cfg.get("swing_1d_expiry_days", 30))) if pos.get("interval") == "1d" else expiry_days
-        if age_days >= pos_expiry_days:
+        profit_protected = bool(cfg.get("profit_protected_no_expiry", True)) and bool(pos.get("tp1_hit"))
+        if not profit_protected and age_days >= pos_expiry_days:
             pos["expiry_days"] = round(age_days, 1)
             blended_net = partial_tp.compute_blended_pnl_pct(pos, price, round_trip_cost_pct=0.30)
             outcome = "WIN" if (pos.get("tp1_hit") and blended_net > 0.0) else "EXPIRED"
@@ -246,7 +272,14 @@ def run_cycle(token, chat_id, cfg):
                 signal_history.record_outcome(pos, "LOSS", price, details=_outcome_details())
             continue
 
-        for event, level in (("tp1", pos.get("tp1")), ("tp2", pos.get("tp2")), ("tp3", pos.get("tp3"))):
+        terminal_target = "tp5" if pos.get("tp5") is not None else ("tp4" if pos.get("tp4") is not None else "tp3")
+        for event, level in (
+            ("tp1", pos.get("tp1")),
+            ("tp2", pos.get("tp2")),
+            ("tp3", pos.get("tp3")),
+            ("tp4", pos.get("tp4")),
+            ("tp5", pos.get("tp5")),
+        ):
             if level is None:
                 continue
             if price >= float(level) and not pos.get(f"{event}_hit"):
@@ -255,9 +288,9 @@ def run_cycle(token, chat_id, cfg):
                     signal_lifecycle.record_target(pos, int(event[-1]), price=price)
                 except Exception as exc:
                     log("POSITION_STATUS", "lifecycle target error:", exc)
-                if event == "tp3":
-                    _close(pos, "closed_tp3", price, now, "WIN")
-                    if _emit_event(token, chat_id, pos, "tp3", _status_message(pos, price), notifications):
+                if event == terminal_target:
+                    _close(pos, f"closed_{event}", price, now, "WIN")
+                    if _emit_event(token, chat_id, pos, event, _status_message(pos, price), notifications):
                         emitted += 1
                     signal_history.record_outcome(pos, "WIN", price, details=_outcome_details())
                     break

@@ -58,6 +58,7 @@ def _journal_open(pos):
         source=pos.get("source"), setup_type=pos.get("setup_type"),
         interval=pos.get("interval"), entry=pos["entry"], stop=pos["sl"],
         tp1=pos["tp1"], tp2=pos["tp2"], tp3=pos["tp3"],
+        tp4=pos.get("tp4"), tp5=pos.get("tp5"),
         rating=pos.get("rating"), score=pos.get("score"),
         potential_pct=pos.get("potential_pct"), risk_pct=pos.get("risk_pct"), rr=pos.get("rr"),
         mode=pos.get("mode", "paper"), exchange=pos.get("exchange"),
@@ -86,6 +87,8 @@ def open_picks(picks, cfg, source="daily"):
         tp1 = float(r.get("t1", fallback["tp1"]))
         tp2 = float(r.get("t2", fallback["tp2"]))
         tp3 = float(r.get("t3", fallback["tp3"]))
+        tp4 = float(r["t4"]) if r.get("t4") is not None else None
+        tp5 = float(r["t5"]) if r.get("t5") is not None else None
         requested_notional = r.get("notional_usdt")
         if requested_notional is None and cfg.get("account_equity_usdt") is not None:
             try:
@@ -129,11 +132,15 @@ def open_picks(picks, cfg, source="daily"):
             "coin": coin, "entry": entry,
             "entry_ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "sl": sl, "tp1": tp1, "tp2": tp2, "tp3": tp3,
+            "tp4": tp4, "tp5": tp5,
             "sl_pct": max(0.0, 1 - sl / entry) if entry else 0.0,
             "tp1_pct": max(0.0, tp1 / entry - 1) if entry else 0.0,
             "tp2_pct": max(0.0, tp2 / entry - 1) if entry else 0.0,
             "tp3_pct": max(0.0, tp3 / entry - 1) if entry else 0.0,
+            "tp4_pct": max(0.0, tp4 / entry - 1) if (entry and tp4 is not None) else None,
+            "tp5_pct": max(0.0, tp5 / entry - 1) if (entry and tp5 is not None) else None,
             "tp1_hit": False, "tp2_hit": False, "tp3_hit": False,
+            "tp4_hit": False, "tp5_hit": False,
             "status": "open", "close_ts": None, "close_price": None,
             "realized_pnl_pct": None, "realized_pnl_usdt": None,
             "rating": r.get("rating", "BUY"), "score": r.get("score"), "potential_pct": r.get("potential_pct"),
@@ -141,7 +148,9 @@ def open_picks(picks, cfg, source="daily"):
             "setup_type": r.get("setup_type"), "interval": r.get("interval"),
             "source": source, "mode": "paper", "exchange": r.get("exchange"),
             "component_flags": dict(r.get("component_flags") or {}),
-            "staged_targets": {"t1": tp1, "t2": tp2, "t3": tp3},
+            "staged_targets": {
+                k: v for k, v in (("t1", tp1), ("t2", tp2), ("t3", tp3), ("t4", tp4), ("t5", tp5)) if v is not None
+            },
             "atr": float(r.get("atr") or 0.0),
             "remaining_fraction": 1.0,
             "realized_legs": [],
@@ -204,6 +213,10 @@ def attach_execution(position_id, exchange=None, order_id=None, fill_qty=None, f
                 pos["tp1"] = new_entry * (1 + float(pos.get("tp1_pct", 0.05)))
                 pos["tp2"] = new_entry * (1 + float(pos.get("tp2_pct", 0.10)))
                 pos["tp3"] = new_entry * (1 + float(pos.get("tp3_pct", 0.20)))
+                if pos.get("tp4_pct") is not None:
+                    pos["tp4"] = new_entry * (1 + float(pos["tp4_pct"]))
+                if pos.get("tp5_pct") is not None:
+                    pos["tp5"] = new_entry * (1 + float(pos["tp5_pct"]))
             if fill_qty is not None:
                 pos["notional_usdt"] = float(fill_qty) * new_entry
         pos["mode"] = "live"
@@ -263,7 +276,9 @@ def _record_target(pos, event, price, cfg=None):
     store.position_event(event, pos["coin"], pos["entry"], price=price)
     trade_journal.record("target", pos["position_id"], coin=pos["coin"], status=pos["status"],
                          target=event, price=price, pct=round(pct, 4), tp1_hit=pos.get("tp1_hit"),
-                         tp2_hit=pos.get("tp2_hit"), tp3_hit=pos.get("tp3_hit"))
+                         tp2_hit=pos.get("tp2_hit"), tp3_hit=pos.get("tp3_hit"),
+                         tp4_hit=pos.get("tp4_hit") if pos.get("tp4") is not None else None,
+                         tp5_hit=pos.get("tp5_hit") if pos.get("tp5") is not None else None)
 
 
 def _close(pos, status, price, now, outcome):
@@ -280,6 +295,8 @@ def _close(pos, status, price, now, outcome):
                          outcome=outcome, price=price, realized_pnl_pct=pos["realized_pnl_pct"],
                          realized_pnl_usdt=pos.get("realized_pnl_usdt"), notional_usdt=pos.get("notional_usdt"),
                          tp1_hit=pos.get("tp1_hit"), tp2_hit=pos.get("tp2_hit"), tp3_hit=pos.get("tp3_hit"),
+                         tp4_hit=pos.get("tp4_hit") if pos.get("tp4") is not None else None,
+                         tp5_hit=pos.get("tp5_hit") if pos.get("tp5") is not None else None,
                          exchange=pos.get("exchange"), order_id=pos.get("order_id"), mode=pos.get("mode", "paper"))
 
 
@@ -301,10 +318,17 @@ def _status_msg(pos, price):
     if pos.get("tp1_hit"): flags.append("TP1✓")
     if pos.get("tp2_hit"): flags.append("TP2✓")
     if pos.get("tp3_hit"): flags.append("TP3✓")
+    if pos.get("tp4_hit"): flags.append("TP4✓")
+    if pos.get("tp5_hit"): flags.append("TP5✓")
     progress = " · ".join(flags) if flags else "No TP hit"
+    tp_extra = ""
+    if pos.get("tp4") is not None:
+        tp_extra += f" · TP4: {fmt_price(pos.get('tp4'))}"
+    if pos.get("tp5") is not None:
+        tp_extra += f" · TP5: {fmt_price(pos.get('tp5'))}"
     return (f"📊 <b>TRADE STATUS · {e}</b>\n"
             f"Entry: {fmt_price(entry)} · Now: {fmt_price(price)} · P&L: <b>{pct:+.2f}%</b>\n"
-            f"SL: {fmt_price(pos.get('sl'))} · TP1: {fmt_price(pos.get('tp1'))} · TP2: {fmt_price(pos.get('tp2'))} · TP3: {fmt_price(pos.get('tp3'))}\n"
+            f"SL: {fmt_price(pos.get('sl'))} · TP1: {fmt_price(pos.get('tp1'))} · TP2: {fmt_price(pos.get('tp2'))} · TP3: {fmt_price(pos.get('tp3'))}{tp_extra}\n"
             f"Progress: {progress} · Mode: {esc(pos.get('mode','paper'))}")
 
 
@@ -350,18 +374,26 @@ def check_positions(token, chat_id, cfg):
         partial_tp.ratchet_trailing_stop(pos, price, cfg)
 
         def _outcome_details():
+            hits = {
+                "t1": bool(pos.get("tp1_hit")),
+                "t2": bool(pos.get("tp2_hit")),
+                "t3": bool(pos.get("tp3_hit")),
+            }
+            if pos.get("tp4") is not None:
+                hits["t4"] = bool(pos.get("tp4_hit"))
+            if pos.get("tp5") is not None:
+                hits["t5"] = bool(pos.get("tp5_hit"))
             return {
-                "staged_targets": pos.get("staged_targets") or {"t1": pos.get("tp1"), "t2": pos.get("tp2"), "t3": pos.get("tp3")},
-                "staged_target_hits": {
-                    "t1": bool(pos.get("tp1_hit")),
-                    "t2": bool(pos.get("tp2_hit")),
-                    "t3": bool(pos.get("tp3_hit")),
+                "staged_targets": pos.get("staged_targets") or {
+                    k: v for k, v in (("t1", pos.get("tp1")), ("t2", pos.get("tp2")), ("t3", pos.get("tp3")), ("t4", pos.get("tp4")), ("t5", pos.get("tp5"))) if v is not None
                 },
+                "staged_target_hits": hits,
                 "realized_pnl_pct": pos.get("realized_pnl_pct"),
             }
 
         pos_expiry_days = max(expiry_days, float(cfg.get("swing_1d_expiry_days", 30))) if pos.get("interval") == "1d" else expiry_days
-        if age_days >= pos_expiry_days:
+        profit_protected = bool(cfg.get("profit_protected_no_expiry", True)) and bool(pos.get("tp1_hit"))
+        if not profit_protected and age_days >= pos_expiry_days:
             pos["expiry_days"] = age_days
             blended_net = partial_tp.compute_blended_pnl_pct(pos, price, round_trip_cost_pct=0.30)
             outcome = "WIN" if (pos.get("tp1_hit") and blended_net > 0.0) else "EXPIRED"
@@ -380,13 +412,20 @@ def check_positions(token, chat_id, cfg):
                 signal_history.record_outcome(pos, "LOSS", price, details=_outcome_details())
             continue
 
-        for event, level in (("tp1", pos.get("tp1")), ("tp2", pos.get("tp2")), ("tp3", pos.get("tp3"))):
+        terminal_target = "tp5" if pos.get("tp5") is not None else ("tp4" if pos.get("tp4") is not None else "tp3")
+        for event, level in (
+            ("tp1", pos.get("tp1")),
+            ("tp2", pos.get("tp2")),
+            ("tp3", pos.get("tp3")),
+            ("tp4", pos.get("tp4")),
+            ("tp5", pos.get("tp5")),
+        ):
             if level is None:
                 continue
             if price >= float(level) and not pos.get(f"{event}_hit"):
                 _record_target(pos, event, price, cfg=cfg)
-                if event == "tp3":
-                    _close(pos, "closed_tp3", price, now, "WIN")
+                if event == terminal_target:
+                    _close(pos, f"closed_{event}", price, now, "WIN")
                     signal_history.record_outcome(pos, "WIN", price, details=_outcome_details())
                     break
 

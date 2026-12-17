@@ -258,9 +258,10 @@ def _rank_trade_candidates(hits, cfg):
     return scored
 
 def _check_orderbook_liquidity(coin, cfg):
-    """Reject thin or wide-spread SPOT order books before emitting Telegram BUY alerts."""
+    """Reject thin books, wide spreads, or heavy overhead ask walls; compute OBI."""
     try:
-        book = http_json(f"https://data-api.binance.vision/api/v3/depth?symbol={coin}USDT&limit=5", timeout=6)
+        limit = int((cfg or {}).get("orderbook_depth_limit", 20) or 20)
+        book = http_json(f"https://data-api.binance.vision/api/v3/depth?symbol={coin}USDT&limit={limit}", timeout=6)
         bids = (book or {}).get("bids") or []
         asks = (book or {}).get("asks") or []
         if not bids or not asks:
@@ -272,13 +273,38 @@ def _check_orderbook_liquidity(coin, cfg):
             return False, "orderbook_thin_depth", {}
         spread_pct = ((best_ask - best_bid) / mid) * 100.0
         ask_depth_usdt = sum(float(p) * float(q) for p, q in asks[:5])
+        bid_1pct = sum(float(p) * float(q) for p, q in bids if float(p) >= mid * 0.99)
+        ask_1pct = sum(float(p) * float(q) for p, q in asks if float(p) <= mid * 1.01)
+        if bid_1pct <= 0.0 and ask_1pct <= 0.0:
+            bid_1pct = sum(float(p) * float(q) for p, q in bids[:5])
+            ask_1pct = ask_depth_usdt
+        obi_1pct = (bid_1pct - ask_1pct) / max(bid_1pct + ask_1pct, 1e-9)
+
+        wall_window_pct = float((cfg or {}).get("orderbook_wall_window_pct", 0.8) or 0.8)
+        ask_wall_usdt = sum(
+            float(p) * float(q) for p, q in asks if float(p) <= best_ask * (1.0 + wall_window_pct / 100.0)
+        )
+        bid_support_usdt = sum(
+            float(p) * float(q) for p, q in bids if float(p) >= best_bid * (1.0 - wall_window_pct / 100.0)
+        )
+        denom_support = bid_support_usdt if bid_support_usdt > 0.0 else max(bid_1pct, 1.0)
+        ask_wall_ratio = ask_wall_usdt / max(denom_support, 1e-9)
+
         max_spread = float((cfg or {}).get("orderbook_max_spread_pct", 0.20) or 0.20)
         min_depth = float((cfg or {}).get("default_position_notional_usdt", 300.0) or 300.0) * float((cfg or {}).get("orderbook_min_depth_mult", 1.0) or 1.0)
-        meta = {"spread_pct": round(spread_pct, 4), "ask_depth_usdt": round(ask_depth_usdt, 2)}
+        max_wall_ratio = float((cfg or {}).get("orderbook_max_ask_wall_ratio", 3.0) or 3.0)
+        meta = {
+            "spread_pct": round(spread_pct, 4),
+            "ask_depth_usdt": round(ask_depth_usdt, 2),
+            "obi_1pct": round(obi_1pct, 4),
+            "ask_wall_ratio": round(ask_wall_ratio, 3),
+        }
         if spread_pct > max_spread:
             return False, "orderbook_spread", meta
         if ask_depth_usdt < min_depth:
             return False, "orderbook_thin_depth", meta
+        if ask_wall_ratio >= max_wall_ratio:
+            return False, "orderbook_ask_wall", meta
         return True, "ok", meta
     except Exception as exc:
         log("BUY", f"orderbook check unavailable for {coin}:", exc)
@@ -341,6 +367,14 @@ def _signal_message(r):
         f"• <b>TP2:</b> {fmt_price(t2)} (+{tp2_pct:.1f}%)",
         f"• <b>TP3:</b> {fmt_price(t3)} (+{tp3_pct:.1f}%)",
     ]
+    if r.get("t4") is not None:
+        t4 = float(r["t4"])
+        tp4_pct = ((t4 / entry) - 1.0) * 100.0 if entry else 0.0
+        lines.append(f"• <b>TP4:</b> {fmt_price(t4)} (+{tp4_pct:.1f}%)")
+    if r.get("t5") is not None:
+        t5 = float(r["t5"])
+        tp5_pct = ((t5 / entry) - 1.0) * 100.0 if entry else 0.0
+        lines.append(f"• <b>TP5:</b> {fmt_price(t5)} (+{tp5_pct:.1f}%)")
     return lines
 
 def _dedupe_buy_signals(hits, fired, now_ts, active_coins=None, entry_change_pct=0.02, limit=None, audit=None, cfg=None):
@@ -664,11 +698,14 @@ def run_buy(token, chat_id, realtime_cache=None):
             ok, ob_reason, ob_meta = _check_orderbook_liquidity(r.get("coin", ""), cfg)
             if ok:
                 r.update(ob_meta)
+                if float(ob_meta.get("obi_1pct", 0.0) or 0.0) >= 0.20:
+                    r["trade_quality"] = round(min(100.0, float(r.get("trade_quality", 0.0)) + 3.0), 1)
                 liquid.append(r)
             else:
                 audit.reject(ob_reason)
                 updates.pop(str(r.get("coin", "")).upper(), None)
                 log("BUY", f"Orderbook guard rejected {r.get('coin')}: {ob_reason} {ob_meta}")
+        liquid.sort(key=lambda r: (-r["trade_quality"], -r["score"], -r["rr"], -r["potential_pct"]))
         selected = liquid
     else:
         selected = ranked

@@ -17,6 +17,7 @@ from entry_engine import evaluate_entry
 from expansion import classify_expansion
 from traps import detect_price_trap
 from smart_money.volume_cvd import compute_volume_cvd_analytics
+from signals import compute_dynamic_5tp
 
 BN = "https://data-api.binance.vision"
 INTERVALS = ("5m", "15m", "1h", "4h", "1d")
@@ -33,9 +34,11 @@ STAGED_TP_ATR = {
 COST_PCT = 0.30
 MAX_STOP_PCT = 0.035
 BREAKEVEN_BUFFER_PCT = 0.35
-TP1_ALLOC = 0.50
-TP2_ALLOC = 0.30
-TP3_ALLOC = 0.20
+TP1_ALLOC = 0.40
+TP2_ALLOC = 0.25
+TP3_ALLOC = 0.15
+TP4_ALLOC = 0.10
+TP5_ALLOC = 0.10
 
 
 def interval_risk_defaults(interval, cfg=None):
@@ -294,27 +297,52 @@ def _signal_at(rows, i, interval, min_vol_x=1.05, min_potential_pct=1.2,
         stop = price - stop_dist
         risk_pct = (price / stop - 1) * 100
         tp1_atr, tp2_atr, tp3_atr = STAGED_TP_ATR.get(interval, (1.40, 2.60, 3.80))
-        t1 = max(price * (1.0 + iv_def["tp1_min_pct"]), price + tp1_atr * atr)
-        t2 = max(t1 * 1.008, price + tp2_atr * atr)
-        t3 = max(t2 * 1.010, price + tp3_atr * atr)
-        target = min(price * (1 + max_potential_pct / 100), t3)
-        potential = (target / price - 1) * 100
-        if potential < min_potential_pct:
+        swing_highs = [
+            highs[idx] for idx in range(1, len(highs) - 1)
+            if highs[idx] >= highs[idx - 1] and highs[idx] >= highs[idx + 1] and highs[idx] > price
+        ]
+        if resistance > price:
+            swing_highs.append(resistance)
+        dyn5 = compute_dynamic_5tp(
+            price, atr, interval,
+            strategy_name="ABSORPTION_BOUNCE",
+            trend_state=trend_state,
+            swing_highs=swing_highs,
+            cfg=None,
+            params={"tp1_atr": tp1_atr, "tp1_min_pct": iv_def["tp1_min_pct"], "tp2_atr": tp2_atr, "tp3_atr": tp3_atr},
+        )
+        max_env_px = price * (1.0 + float(max_potential_pct) / 100.0)
+        t1 = min(max_env_px, dyn5["t1"])
+        t2 = min(max_env_px, max(t1, dyn5["t2"]))
+        t3 = min(max_env_px, max(t2, dyn5["t3"]))
+        t4 = min(max_env_px, max(t3, dyn5["t4"]))
+        t5 = min(max_env_px, max(t4, dyn5["t5"]))
+        potential_core = (t3 / price - 1) * 100
+        if potential_core < min_potential_pct:
             return None
+        target = t5
+        potential = (t5 / price - 1) * 100
         score = max(score, 62.0)
 
-    rr = potential / risk_pct if risk_pct > 0 else 0
+    rr = (potential_core if not legacy_mode else potential) / risk_pct if risk_pct > 0 else 0
     if score < min_score or rr < min_rr:
         return None
     if trend_state == "BEARISH" and (not legacy_mode or setup != "REVERSAL"):
         return None
 
-    return {"timestamp": rows[i][0], "entry": price, "stop": stop,
-            "t1": t1, "t2": t2, "t3": target, "target": target,
-            "atr": atr, "potential_pct": potential, "risk_pct": risk_pct,
-            "rr": rr, "score": score, "setup_type": setup,
-            "interval": interval, "trend_4h": trend_state, "rsi": rsi,
-            "vol_x": vol_x}
+    sig_out = {
+        "timestamp": rows[i][0], "entry": price, "stop": stop,
+        "t1": t1, "t2": t2, "t3": target if legacy_mode else t3, "target": target,
+        "atr": atr, "potential_pct": potential, "risk_pct": risk_pct,
+        "rr": rr, "score": score, "setup_type": setup,
+        "interval": interval, "trend_4h": trend_state, "rsi": rsi,
+        "vol_x": vol_x,
+    }
+    if not legacy_mode:
+        sig_out["t4"] = t4
+        sig_out["t5"] = t5
+        sig_out["tp5_pct"] = round(potential, 2)
+    return sig_out
 
 
 EXPANSION_MILESTONES = (5, 10, 20, 30, 50, 80)
@@ -325,29 +353,40 @@ def _evaluate(rows, signal_i, signal, horizon, legacy_mode=False):
     A candle that touches both active SL and a target is treated conservatively:
     SL happens first.
     """
-    end = min(len(rows), signal_i + 1 + horizon)
+    eff_end = min(len(rows), signal_i + 1 + horizon)
+    runner_end = min(len(rows), signal_i + 1 + max(horizon * 4, 180))
     entry = float(signal["entry"])
     active_stop = float(signal["stop"])
     target = float(signal["target"])
     t1 = signal.get("t1")
     t2 = signal.get("t2")
+    t3 = signal.get("t3")
+    t4 = signal.get("t4")
+    t5 = signal.get("t5")
     use_partial = (not legacy_mode) and (t1 is not None) and (t2 is not None)
+    use_5tp = use_partial and ((t4 is not None) or (t5 is not None))
     atr_val = float(signal.get("atr") or entry * 0.015)
-    trail_dist = max(atr_val * 1.8, entry * 0.010)
 
     reached = {str(p): False for p in EXPANSION_MILESTONES}
     tp1_hit = False
     tp2_hit = False
+    tp3_hit = False
+    tp4_hit = False
+    tp5_hit = False
     rem = 1.0
     realized = 0.0
     peak = entry
     max_high = entry
     min_low = entry
 
-    for j in range(signal_i + 1, end):
-        high = float(rows[j][2])
-        low = float(rows[j][3])
-        close = float(rows[j][4])
+    j = signal_i + 1
+    while j < eff_end:
+        row = rows[j]
+        open_p = float(row[1])
+        high = float(row[2])
+        low = float(row[3])
+        close = float(row[4])
+        vol_j = float(row[5]) if len(row) > 5 else 0.0
         max_high = max(max_high, high)
         min_low = min(min_low, low)
         mfe_pct = (max_high / entry - 1.0) * 100.0
@@ -358,8 +397,11 @@ def _evaluate(rows, signal_i, signal, horizon, legacy_mode=False):
             ret_pct = realized + rem * ((active_stop / entry - 1.0) * 100.0) - COST_PCT
             outcome = "WIN" if (use_partial and tp1_hit and ret_pct > 0.0) else "LOSS"
             return {
-                "outcome": outcome, "exit_i": j, "tp1_hit": tp1_hit, "tp2_hit": tp2_hit,
-                "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct, "milestones": reached,
+                "outcome": outcome, "exit_i": j,
+                "tp1_hit": tp1_hit, "tp2_hit": tp2_hit, "tp3_hit": tp3_hit,
+                "tp4_hit": tp4_hit, "tp5_hit": tp5_hit,
+                "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct,
+                "max_gain_pct": round(mfe_pct, 2), "milestones": reached,
             }
 
         for pct in EXPANSION_MILESTONES:
@@ -373,43 +415,103 @@ def _evaluate(rows, signal_i, signal, horizon, legacy_mode=False):
                 realized += leg * ((float(t1) / entry - 1.0) * 100.0)
                 rem -= leg
                 active_stop = max(active_stop, entry * (1.0 + BREAKEVEN_BUFFER_PCT / 100.0))
+                if use_5tp:
+                    eff_end = runner_end
             if tp1_hit and not tp2_hit and high >= float(t2):
                 tp2_hit = True
                 leg = min(rem, TP2_ALLOC)
                 realized += leg * ((float(t2) / entry - 1.0) * 100.0)
                 rem -= leg
-            if high >= target:
-                ret_pct = realized + rem * ((target / entry - 1.0) * 100.0) - COST_PCT
-                return {
-                    "outcome": "WIN", "exit_i": j, "tp1_hit": True, "tp2_hit": True,
-                    "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct, "milestones": reached,
-                }
-            if tp2_hit:
-                peak = max(peak, high)
-                be_floor = entry * (1.0 + BREAKEVEN_BUFFER_PCT / 100.0)
-                active_stop = max(active_stop, min(close, max(be_floor, peak - trail_dist)))
+
+            if use_5tp:
+                if tp2_hit and t3 is not None and not tp3_hit and high >= float(t3):
+                    tp3_hit = True
+                    leg = min(rem, TP3_ALLOC)
+                    realized += leg * ((float(t3) / entry - 1.0) * 100.0)
+                    rem -= leg
+                if tp3_hit and t4 is not None and not tp4_hit and high >= float(t4):
+                    tp4_hit = True
+                    leg = min(rem, TP4_ALLOC) if t5 is not None else rem
+                    realized += leg * ((float(t4) / entry - 1.0) * 100.0)
+                    rem -= leg
+                    if t5 is None or rem <= 1e-9:
+                        ret_pct = realized - COST_PCT
+                        return {
+                            "outcome": "WIN", "exit_i": j,
+                            "tp1_hit": True, "tp2_hit": True, "tp3_hit": True,
+                            "tp4_hit": True, "tp5_hit": False,
+                            "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct,
+                            "max_gain_pct": round(mfe_pct, 2), "milestones": reached,
+                        }
+                term_tp5 = float(t5 if t5 is not None else target)
+                if high >= term_tp5:
+                    tp5_hit = True
+                    ret_pct = realized + rem * ((term_tp5 / entry - 1.0) * 100.0) - COST_PCT
+                    return {
+                        "outcome": "WIN", "exit_i": j,
+                        "tp1_hit": True, "tp2_hit": True, "tp3_hit": True,
+                        "tp4_hit": True, "tp5_hit": True,
+                        "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct,
+                        "max_gain_pct": round(mfe_pct, 2), "milestones": reached,
+                    }
+                if tp3_hit:
+                    peak = max(peak, high)
+                    base_vol = (
+                        sum(float(rows[k][5]) for k in range(max(0, j - 20), j)) / max(1, min(20, j))
+                        if j > 0 else 0.0
+                    )
+                    vol_x_j = (vol_j / base_vol) if base_vol > 0 else 0.0
+                    rng_j = max(high - low, 1e-12)
+                    uwick_j = max(0.0, high - max(open_p, close)) / rng_j
+                    mult = 1.0 if (vol_x_j >= 4.0 and uwick_j >= 0.45) else 2.5
+                    trail_dist = max(atr_val * mult, entry * 0.010)
+                    be_floor = entry * (1.0 + BREAKEVEN_BUFFER_PCT / 100.0)
+                    active_stop = max(active_stop, min(close, max(be_floor, peak - trail_dist)))
+            else:
+                if high >= target:
+                    ret_pct = realized + rem * ((target / entry - 1.0) * 100.0) - COST_PCT
+                    return {
+                        "outcome": "WIN", "exit_i": j,
+                        "tp1_hit": True, "tp2_hit": True, "tp3_hit": True,
+                        "tp4_hit": False, "tp5_hit": False,
+                        "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct,
+                        "max_gain_pct": round(mfe_pct, 2), "milestones": reached,
+                    }
+                if tp2_hit:
+                    peak = max(peak, high)
+                    trail_dist = max(atr_val * 1.8, entry * 0.010)
+                    be_floor = entry * (1.0 + BREAKEVEN_BUFFER_PCT / 100.0)
+                    active_stop = max(active_stop, min(close, max(be_floor, peak - trail_dist)))
         else:
             if high >= target:
                 return {
-                    "outcome": "WIN", "exit_i": j, "tp1_hit": True, "tp2_hit": True,
+                    "outcome": "WIN", "exit_i": j,
+                    "tp1_hit": True, "tp2_hit": True, "tp3_hit": True,
+                    "tp4_hit": False, "tp5_hit": False,
                     "ret_pct": (target / entry - 1.0) * 100.0 - COST_PCT,
-                    "mfe_pct": mfe_pct, "mae_pct": mae_pct, "milestones": reached,
+                    "mfe_pct": mfe_pct, "mae_pct": mae_pct,
+                    "max_gain_pct": round(mfe_pct, 2), "milestones": reached,
                 }
+        j += 1
 
-    last = float(rows[end - 1][4])
+    last_idx = max(signal_i + 1, eff_end - 1)
+    last = float(rows[min(last_idx, len(rows) - 1)][4])
     mfe_pct = (max_high / entry - 1.0) * 100.0
     mae_pct = (min_low / entry - 1.0) * 100.0
     ret_pct = realized + rem * ((last / entry - 1.0) * 100.0) - COST_PCT
     outcome = "WIN" if (use_partial and tp1_hit and ret_pct > 0.0) else "EXPIRED"
     return {
-        "outcome": outcome, "exit_i": end - 1, "tp1_hit": tp1_hit, "tp2_hit": tp2_hit,
-        "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct, "milestones": reached,
+        "outcome": outcome, "exit_i": min(last_idx, len(rows) - 1),
+        "tp1_hit": tp1_hit, "tp2_hit": tp2_hit, "tp3_hit": tp3_hit,
+        "tp4_hit": tp4_hit, "tp5_hit": tp5_hit,
+        "ret_pct": ret_pct, "mfe_pct": mfe_pct, "mae_pct": mae_pct,
+        "max_gain_pct": round(mfe_pct, 2), "milestones": reached,
     }
 
 
 def run_symbol(symbol, interval="15m", bars=3000, warmup=100,
                min_vol_x=1.05, min_potential_pct=1.2,
-               max_potential_pct=40.0, min_score=58.0, min_rr=1.4,
+               max_potential_pct=200.0, min_score=58.0, min_rr=1.4,
                require_retest=False, require_cvd=True, max_stop_pct=None,
                legacy_mode=False, rows=None, trend_rows=None, btc_trend_rows=None,
                max_atr_pct=None, min_body_ratio=None, max_upper_wick=0.30,

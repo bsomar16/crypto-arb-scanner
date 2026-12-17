@@ -76,8 +76,9 @@ FEATURE_COLUMNS = [
     "oi_change_24h", "liquidation_ratio",
     # Session
     "hour_of_day", "day_of_week", "is_asian_session", "is_eu_session", "is_us_session",
-    # Target
-    "potential_pct", "rr", "risk_pct"
+    # Target & Early-Pump / Orderbook features
+    "potential_pct", "rr", "risk_pct",
+    "rs_btc_6bar", "vol_compression", "taker_buy_ratio", "obi_1pct"
 ]
 
 SETUP_TYPE_MAP = {
@@ -315,10 +316,14 @@ class MLClassifier:
             features["is_eu_session"] = 1.0 if 8 <= dt.hour < 16 else 0.0
             features["is_us_session"] = 1.0 if 16 <= dt.hour < 24 else 0.0
             
-            # Target-related (for training)
+            # Target-related & Early-Pump / Orderbook features
             features["potential_pct"] = float(signal.get("potential_pct", 0))
             features["rr"] = float(signal.get("rr", 0))
             features["risk_pct"] = float(signal.get("risk_pct", 0))
+            features["rs_btc_6bar"] = float(signal.get("rs_btc_6bar", 0.0) or 0.0)
+            features["vol_compression"] = float(signal.get("vol_compression", 1.0) or 1.0)
+            features["taker_buy_ratio"] = float(signal.get("taker_buy_ratio", 0.5) or 0.5)
+            features["obi_1pct"] = float(signal.get("obi_1pct", 0.0) or 0.0)
             
             # Build feature vector in correct order
             vec = []
